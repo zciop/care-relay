@@ -49,6 +49,11 @@ const TEXT = {
     titleLabel: (label) => `${label}에 요청을 보낼까요?`,
     titleOrigin: (origin) => `${origin}에 요청을 보낼까요?`,
     noReads: '읽는 항목이 없어요.',
+    purposeBound: (n) => `목적 고정 · 이 사이트가 다시 위임해도 이 ${n}개 항목만(⊆)`,
+    diffSummary: (nw, kn, nv) => `이번에 새로 공유 ${nw} · 이미 공유함 ${kn} · 절대 안 보냄 ${nv}`,
+    diffNew: '새로 공유',
+    diffKnown: '이미 공유',
+    lastRuleTooMuch: (n) => `지난번 거절 이유: 정보가 너무 많음 → 이번에는 ${n}개 항목만 보내요.`,
   },
   en: {
     kicker: 'About to connect to another site',
@@ -69,6 +74,11 @@ const TEXT = {
     titleLabel: (label) => `Send a request to ${label}?`,
     titleOrigin: (origin) => `Send a request to ${origin}?`,
     noReads: 'Nothing will be read.',
+    purposeBound: (n) => `Purpose-bound · if this site re-delegates: only ${n} field${Number(n) === 1 ? '' : 's'} (⊆)`,
+    diffSummary: (nw, kn, nv) => `New this time: ${nw} · Already shared with this site: ${kn} · Never shared: ${nv}`,
+    diffNew: 'New',
+    diffKnown: 'Already shared',
+    lastRuleTooMuch: (n) => `Last time you said: too much information → sending ${n} fields only.`,
   },
 }
 
@@ -103,6 +113,15 @@ const STYLE = `
   code.origin { font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; font-size: 13px; font-weight: 700; background: #14231f; color: #f2efe6; border-radius: 8px; padding: 4px 8px; word-break: break-all; }
   .purpose { margin: 10px 0 0; font-size: 15px; }
   .purpose-label { display: inline-block; font-size: 11px; font-weight: 800; color: #1f6f5c; background: #dcefe6; border-radius: 999px; padding: 3px 9px; margin-right: 8px; letter-spacing: .03em; }
+  .delegation { margin: 8px 0 0; font-size: 12px; font-weight: 700; color: #27466f; background: #e9eef6; border: 1px solid #cdd7e6; border-radius: 9px; padding: 6px 10px; }
+  .delegation[hidden] { display: none; }
+  .diff-summary { margin: 0 0 8px; font-size: 12px; font-weight: 800; color: #33473f; background: #f4efe4; border: 1px solid #dfd7c6; border-radius: 9px; padding: 6px 10px; }
+  .diff-summary[hidden] { display: none; }
+  .read-chip { justify-self: start; font-size: 10.5px; font-weight: 800; border-radius: 999px; padding: 1px 8px; margin-top: 2px; }
+  .read-chip.new { background: #dcefe6; color: #1f6f5c; }
+  .read-chip.known { background: #e5e5e2; color: #5d6e66; }
+  .rule-note { margin: 12px 0 0; font-size: 12.5px; font-weight: 800; color: #6c4a16; background: #f6e8cf; border: 1px solid #e7d1a6; border-radius: 9px; padding: 7px 10px; }
+  .rule-note[hidden] { display: none; }
   .block { margin-top: 16px; border-top: 1px dashed #d8cfbc; padding-top: 12px; }
   .block-title { font-size: 12px; font-weight: 800; color: #5d6e66; letter-spacing: .03em; margin-bottom: 8px; }
   .block-hint { font-weight: 600; color: #8a9791; }
@@ -137,6 +156,7 @@ template.innerHTML = `<style>${STYLE}</style>
         <code class="origin"></code>
       </div>
       <p class="purpose"><span class="purpose-label"></span><span class="purpose-text"></span></p>
+      <p class="delegation" hidden><span aria-hidden="true">🛡</span> <span class="delegation-text"></span></p>
 
       <div class="block">
         <div class="block-title request-title"></div>
@@ -146,6 +166,7 @@ template.innerHTML = `<style>${STYLE}</style>
 
       <div class="block reads-block">
         <div class="block-title reads-title"></div>
+        <div class="diff-summary" hidden></div>
         <ul class="reads"></ul>
       </div>
 
@@ -155,6 +176,7 @@ template.innerHTML = `<style>${STYLE}</style>
       </div>
 
       <p class="note"></p>
+      <div class="rule-note" hidden></div>
 
       <div class="actions">
         <button class="btn primary" type="button" data-act="allow-once"></button>
@@ -169,7 +191,7 @@ template.innerHTML = `<style>${STYLE}</style>
    element registers itself. */
 class CareConsentCard extends HTMLElement {
   static get observedAttributes() {
-    return ['origin', 'label', 'purpose', 'request', 'reads', 'private-fields', 'lang']
+    return ['origin', 'label', 'purpose', 'request', 'reads', 'private-fields', 'lang', 'diff', 'delegation', 'last-rule', 'field-count']
   }
 
   constructor() {
@@ -224,6 +246,49 @@ class CareConsentCard extends HTMLElement {
     q('.purpose-text').textContent = purpose
     q('.request-title').textContent = this._t('requestTitle')
 
+    // F1 · purpose-bound delegation line (shield badge)
+    const delegationRaw = this.getAttribute('delegation')
+    const delegationEl = q('.delegation')
+    if (delegationRaw) {
+      let n = Number(delegationRaw)
+      try {
+        const parsed = JSON.parse(delegationRaw)
+        if (Array.isArray(parsed)) n = parsed.length
+      } catch {
+        /* plain number */
+      }
+      delegationEl.hidden = false
+      q('.delegation-text').textContent = this._t('purposeBound', Number.isFinite(n) ? n : reads.length)
+    } else {
+      delegationEl.hidden = true
+    }
+
+    // F2 · consent diff: new this time / already shared with this site / never shared
+    let diff = null
+    try {
+      const raw = this.getAttribute('diff')
+      if (raw) diff = JSON.parse(raw)
+    } catch {
+      diff = null
+    }
+    const diffEl = q('.diff-summary')
+    if (diff && diff.summary) {
+      diffEl.hidden = false
+      diffEl.textContent = this._t('diffSummary', diff.summary.new ?? 0, diff.summary.alreadyShared ?? 0, diff.summary.neverShared ?? 0)
+    } else {
+      diffEl.hidden = true
+    }
+
+    // F3 · a remembered rejection reason changes this card
+    const lastRule = this.getAttribute('last-rule')
+    const ruleEl = q('.rule-note')
+    if (lastRule === 'too_much_info') {
+      ruleEl.hidden = false
+      ruleEl.textContent = this._t('lastRuleTooMuch', this.getAttribute('field-count') || reads.length)
+    } else {
+      ruleEl.hidden = true
+    }
+
     const LIMIT = 140
     const reqEl = q('blockquote.request')
     const moreBtn = q('.more')
@@ -255,6 +320,12 @@ class CareConsentCard extends HTMLElement {
         v.className = 'read-value'
         v.textContent = r.value ?? ''
         li.append(l, v)
+        if (r.chip === 'new' || r.chip === 'known') {
+          const c = document.createElement('span')
+          c.className = `read-chip ${r.chip}`
+          c.textContent = this._t(r.chip === 'new' ? 'diffNew' : 'diffKnown')
+          li.append(c)
+        }
         readsEl.appendChild(li)
       }
     }
@@ -262,7 +333,8 @@ class CareConsentCard extends HTMLElement {
     q('.private-title').textContent = this._t('privateTitle')
     const privEl = q('.private')
     privEl.innerHTML = ''
-    for (const p of priv) {
+    const privList = diff && Array.isArray(diff.neverSharedFields) && diff.neverSharedFields.length ? diff.neverSharedFields : priv
+    for (const p of privList) {
       const s = document.createElement('span')
       s.textContent = p
       privEl.appendChild(s)

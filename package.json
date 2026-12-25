@@ -12,6 +12,7 @@
     "start": "node server/index.mjs",
     "dev": "node --watch server/index.mjs",
     "build:networks": "node scripts/build-networks.mjs",
+    "build:runtime": "node scripts/sync-runtime.mjs",
     "test": "node --test tests/*.test.mjs"
   }
 }
