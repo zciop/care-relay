@@ -168,22 +168,50 @@ async function listen(server, port, host) {
   return typeof addr === 'object' && addr ? addr.port : port
 }
 
+const DEFAULT_PORTS = { guardian: 8083, pharmacy: 8084, clinic: 8085 }
+const SITE_NAMES = ['guardian', 'pharmacy', 'clinic']
+
 export async function startRelayServers({
   env = process.env,
   dataDir = env.CARE_RELAY_DATA_DIR ?? join(ROOT_DIR, 'data'),
   ports = {},
   host = env.HOST || '127.0.0.1',
   fetchImpl = (...a) => globalThis.fetch(...a),
-  timeoutMs = 3500,
+  timeoutMs = Number(env.PEER_TIMEOUT_MS || 3500),
   registry = createConsentRegistry(),
   now = () => new Date(),
 } = {}) {
-  const guardianPort = ports.guardian ?? Number(env.GUARDIAN_PORT || 8083)
-  const pharmacyPort = ports.pharmacy ?? Number(env.PHARMACY_PORT || 8084)
-  const clinicPort = ports.clinic ?? Number(env.CLINIC_PORT || 8085)
+  // Production switches (local defaults keep the single-process 3-port demo):
+  //   SITE_ROLE=guardian|pharmacy|clinic → this instance starts ONLY that site
+  //   PORT                              → the PaaS-assigned port for that one site
+  //   PUBLIC_*_ORIGIN                   → the public HTTPS origin advertised instead of http://host:port
+  //   PEER_TIMEOUT_MS                   → peer fetch timeout (default 3500)
+  const roleRaw = String(env.SITE_ROLE || '').trim().toLowerCase()
+  if (roleRaw && !SITE_NAMES.includes(roleRaw)) throw new Error(`unknown SITE_ROLE: ${roleRaw}`)
+  const siteRole = roleRaw || ''
+  const shouldStart = (name) => !siteRole || siteRole === name
+  const portFor = (name) => {
+    if (ports[name] !== undefined) return ports[name]
+    const named = env[`${name.toUpperCase()}_PORT`]
+    if (named !== undefined && named !== '') return Number(named)
+    if (siteRole === name && env.PORT !== undefined && env.PORT !== '') return Number(env.PORT)
+    return DEFAULT_PORTS[name]
+  }
+  const advertiseHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host
+  const publicOrigins = Object.fromEntries(
+    SITE_NAMES.map((name) => [name, normalizeOrigin(env[`PUBLIC_${name.toUpperCase()}_ORIGIN`] || '') || '']),
+  )
+  const guardianPort = portFor('guardian')
+  const pharmacyPort = portFor('pharmacy')
+  const clinicPort = portFor('clinic')
 
   const store = createRelayStore({ dataDir })
   const origins = { guardian: '', pharmacy: '', clinic: '' }
+  // Sites this instance does not start still need an advertised origin for
+  // allowed_peers / links / the guardian network text.
+  for (const name of SITE_NAMES) {
+    if (!shouldStart(name)) origins[name] = publicOrigins[name] || `http://${advertiseHost}:${portFor(name)}`
+  }
   const sites = {
     guardian: { dir: join(SITES_DIR, 'guardian'), server: null, port: 0 },
     pharmacy: { dir: join(SITES_DIR, 'pharmacy'), server: null, port: 0 },
@@ -273,8 +301,10 @@ export async function startRelayServers({
       return false
     },
   })
-  sites.pharmacy.port = await listen(sites.pharmacy.server, pharmacyPort, host)
-  origins.pharmacy = `http://${host}:${sites.pharmacy.port}`
+  if (shouldStart('pharmacy')) {
+    sites.pharmacy.port = await listen(sites.pharmacy.server, pharmacyPort, host)
+    origins.pharmacy = publicOrigins.pharmacy || `http://${advertiseHost}:${sites.pharmacy.port}`
+  }
 
   // ------------------------------------------------------------------ clinic
   sites.clinic.server = createSiteServer({
@@ -307,8 +337,10 @@ export async function startRelayServers({
       return false
     },
   })
-  sites.clinic.port = await listen(sites.clinic.server, clinicPort, host)
-  origins.clinic = `http://${host}:${sites.clinic.port}`
+  if (shouldStart('clinic')) {
+    sites.clinic.port = await listen(sites.clinic.server, clinicPort, host)
+    origins.clinic = publicOrigins.clinic || `http://${advertiseHost}:${sites.clinic.port}`
+  }
 
   // ---------------------------------------------------------------- integrity
   async function verifyArtifact(key, doc) {
@@ -644,7 +676,16 @@ export async function startRelayServers({
 
       // ---- consent decision (the card in the browser posts here) ----------
       if (method === 'POST' && path === '/api/consent/decide') {
-        const { sessionId, origin, decision, purpose = '', request = '' } = body || {}
+        const {
+          sessionId,
+          origin,
+          decision,
+          purpose = '',
+          request = '',
+          reason = '',
+          fields = null,
+          parentGrantId = null,
+        } = body || {}
         const check = sanitizeRequestText(request)
         if (!check.ok) {
           sendJson(res, 400, { ok: false, error: check.error })
@@ -657,6 +698,9 @@ export async function startRelayServers({
           purpose,
           label: body?.label || '',
           allowedOrigins: allowedOrigins(),
+          fields,
+          reason,
+          parentGrantId,
         })
         if (!result.ok) {
           const status = result.error === 'peer_not_allowed' ? 403 : 400
@@ -668,12 +712,79 @@ export async function startRelayServers({
           sessionId,
           origin: result.origin,
           purpose,
-          decision,
+          decision: decision === 'delegate' ? 'delegate' : decision,
           outcome: result.allowed ? 'allowed' : 'denied',
+          fields: Array.isArray(result.fields) ? result.fields : undefined,
+          error: result.allowed ? '' : String(reason || ''),
+          parentGrantId: result.parentGrantId || undefined,
           requestPreview: check.text.slice(0, 140),
           requestHash: sha256(check.text),
         })
         sendJson(res, 200, { ...result, auditSeq: entry.seq })
+        return true
+      }
+
+      // ---- consent authorize (used by the browser runtime before a hop) ---
+      if (method === 'POST' && path === '/api/consent/authorize') {
+        const { sessionId, origin, grantId = null, purpose = '', fields = null } = body || {}
+        const auth = registry.authorize({
+          sessionId,
+          origin,
+          grantId,
+          allowedOrigins: allowedOrigins(),
+          purpose,
+          fields,
+        })
+        if (!auth.allowed) {
+          sendJson(res, 403, { ok: false, error: auth.reason, ...auth })
+          return true
+        }
+        sendJson(res, 200, { ok: true, ...auth })
+        return true
+      }
+
+      // ---- audit append from the browser runtime -------------------------
+      // The guardian page runs hops in the browser; this same-origin endpoint
+      // appends the result to the server's hash-chained audit log. The server
+      // re-hashes the request/reply text itself so the chain stays honest.
+      if (method === 'POST' && path === '/api/audit/event') {
+        const originHeader = normalizeOrigin(req.headers.origin || '')
+        if (originHeader && originHeader !== origins.guardian) {
+          sendJson(res, 403, { ok: false, error: 'cross_origin_write_forbidden' })
+          return true
+        }
+        const ev = body?.event || {}
+        const type = ['hop', 'integrity', 'injection'].includes(ev.type) ? ev.type : null
+        if (!type) {
+          sendJson(res, 400, { ok: false, error: 'invalid_event' })
+          return true
+        }
+        const requestText = String(ev.request || '')
+        const replyText = String(ev.reply || '')
+        const entry = store.appendAudit({
+          type,
+          sessionId: body?.sessionId || null,
+          origin: normalizeOrigin(ev.origin || '') || '',
+          network: typeof ev.network === 'string' ? ev.network.slice(0, 64) : '',
+          action: typeof ev.action === 'string' ? ev.action.slice(0, 64) : '',
+          purpose: typeof ev.purpose === 'string' ? ev.purpose.slice(0, 120) : '',
+          decision: typeof ev.decision === 'string' ? ev.decision.slice(0, 32) : '',
+          outcome: typeof ev.outcome === 'string' ? ev.outcome.slice(0, 32) : 'error',
+          fields: Array.isArray(ev.fields) ? ev.fields.slice(0, 20).map(String) : undefined,
+          error: typeof ev.error === 'string' ? ev.error.slice(0, 64) : '',
+          parentGrantId: typeof ev.parentGrantId === 'string' ? ev.parentGrantId.slice(0, 64) : undefined,
+          runtime: 'browser',
+          requestPreview: requestText.slice(0, 140),
+          requestHash: sha256(requestText),
+          replyPreview: replyText.slice(0, 160),
+          replyHash: sha256(replyText),
+        })
+        sendJson(res, 200, {
+          ok: true,
+          auditSeq: entry.seq,
+          hash: entry.hash,
+          chainValid: store.getAudit({}).chainValid,
+        })
         return true
       }
 
@@ -741,12 +852,16 @@ export async function startRelayServers({
           return true
         }
 
-        // Consent: session-scoped per origin, or a single-use grant.
+        // Consent: session-scoped per origin (+purpose), or a single-use grant.
+        // F1: the approval carries its purpose and field list; purpose mismatch
+        // or a field outside the approved card is refused and audited.
         const auth = registry.authorize({
           sessionId,
           origin: policy.origin,
           grantId,
           allowedOrigins: allowedOrigins(),
+          purpose,
+          fields: sly.fields,
         })
         if (!auth.allowed) {
           store.appendAudit({
@@ -762,7 +877,7 @@ export async function startRelayServers({
             requestPreview: check.text.slice(0, 140),
             requestHash: sha256(check.text),
           })
-          sendJson(res, 403, { ok: false, error: auth.reason, origin: policy.origin })
+          sendJson(res, 403, { ok: false, error: auth.reason, origin: policy.origin, ...auth })
           return true
         }
 
@@ -812,6 +927,7 @@ export async function startRelayServers({
             requestHash: sha256(check.text),
             replyPreview: String(result.reply || '').slice(0, 160),
             replyHash: sha256(result.reply || ''),
+            parentGrantId: auth.parentGrantId || undefined,
           })
 
           sendJson(res, 200, {
@@ -823,6 +939,7 @@ export async function startRelayServers({
             actionsCalled: result.actionsCalled || [],
             fields: sly.fields,
             consentScope: auth.scope,
+            parentGrantId: auth.parentGrantId || null,
             auditSeq: entry.seq,
           })
         } catch (err) {
@@ -839,6 +956,7 @@ export async function startRelayServers({
             error: err.code,
             requestPreview: check.text.slice(0, 140),
             requestHash: sha256(check.text),
+            parentGrantId: auth.parentGrantId || undefined,
           })
           const isIntegrity = err.code === 'integrity_mismatch' || err.code === 'integrity_not_pinned'
           const message = isIntegrity
@@ -934,11 +1052,14 @@ export async function startRelayServers({
       return false
     },
   })
-  sites.guardian.port = await listen(sites.guardian.server, guardianPort, host)
-  origins.guardian = `http://${host}:${sites.guardian.port}`
+  if (shouldStart('guardian')) {
+    sites.guardian.port = await listen(sites.guardian.server, guardianPort, host)
+    origins.guardian = publicOrigins.guardian || `http://${advertiseHost}:${sites.guardian.port}`
+  }
 
   return {
     origins,
+    role: siteRole || null,
     ports: {
       guardian: sites.guardian.port,
       pharmacy: sites.pharmacy.port,
@@ -984,6 +1105,9 @@ if (isMain) {
   console.log(`  guardian manifest             → ${guardian}/agent-manifest.json`)
   console.log(`  pharmacy manifest             → ${pharmacy}/agent-manifest.json`)
   console.log(`  clinic manifest               → ${clinic}/agent-manifest.json`)
-  console.log('  (기본 포트: 보호자 8083 · 약국 8084 · 의원 8085 — 프로덕션에서는 각 사이트를 HTTPS 정적 호스팅에 올리고 PHARMACY_ORIGIN/CLINIC_ORIGIN으로 주소를 맞추세요)')
+  console.log('  (기본 포트: 보호자 8083 · 약국 8084 · 의원 8085)')
+  console.log('  (프로덕션: 인스턴스마다 SITE_ROLE=guardian|pharmacy|clinic, PORT=<PaaS 포트>, HOST=0.0.0.0,')
+  console.log('   PUBLIC_GUARDIAN_ORIGIN · PUBLIC_PHARMACY_ORIGIN · PUBLIC_CLINIC_ORIGIN=https://… , PEER_TIMEOUT_MS=3500)')
+  console.log('   브라우저 런타임: /runtime/care-runtime.js — hop은 브라우저에서 실행되고 감사만 서버에 기록됩니다.')
   console.log('')
 }

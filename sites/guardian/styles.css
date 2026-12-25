@@ -54,6 +54,10 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .msg.reply .reply-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
 .msg.reply .reply-actions button { min-height: 36px; padding: 6px 10px; font-size: 12.5px; border-radius: 10px; border-color: var(--green); color: var(--green); }
 .msg.error { justify-self: start; background: var(--red-soft); border: 1px solid #e6bfb8; color: #6d1c16; font-size: 13px; }
+.reject-box { display: grid; gap: 8px; }
+.reject-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip-btn { min-height: 36px; padding: 6px 11px; font-size: 12.5px; border-radius: 999px; border-color: var(--ink2); background: #fff; color: var(--ink); font-weight: 800; }
+.chip-btn.skip { border-color: var(--line); color: var(--ink3); font-weight: 700; }
 .chat-form { display: flex; gap: 8px; margin-top: 8px; padding-top: 10px; border-top: 1px dashed var(--line); }
 .chat-form input { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 12px; padding: 11px 12px; font-size: 14px; background: #fff; color: var(--ink); min-height: 46px; }
 .consent-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 800; color: var(--green); background: var(--green-soft); border-radius: 999px; padding: 4px 10px; margin: 0 6px 6px 0; }
