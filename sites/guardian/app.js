@@ -1,11 +1,20 @@
 // 돌봄 릴레이 — 보호자 대시보드 (브라우저)
 // - Every third-party contact goes through a <care-consent-card> first.
-// - Consent is per hop and remembered per origin for this session only.
+// - Hops run in the BROWSER: ./runtime/care-runtime.js loads the peer
+//   manifest + network, verifies their SHA-256 pins (fail-closed) and calls the
+//   peer's same-origin actions with CORS. The server only stores state + audit.
+// - Consent is per hop, per origin and purpose-bound (F1), remembered per
+//   origin for this session only; a rejection reason becomes a session rule (F3)
+//   and the card shows a consent diff (new / already shared / never shared, F2).
 // - Reads are deny-by-default (sly_data); the card names the exact fields.
 // - Same-origin writes always ask with the browser confirmation modal.
 // - Every consent, hop, integrity check, blocked injection and write lands in the hash-chained audit log.
 // - KO / EN language switch (English is the default for non-Korean browsers).
 import { STRINGS, detectLang, t } from './i18n.js'
+import { createCareRuntime } from './runtime/care-runtime.js'
+import { applyRejectionRule, computeConsentDiff } from './runtime/lib/policy.mjs'
+
+const careRuntime = createCareRuntime()
 
 const $ = (id) => document.getElementById(id)
 
@@ -161,7 +170,54 @@ function askConsent(spec) {
     card.setAttribute('request', spec.request)
     card.setAttribute('reads', JSON.stringify(spec.reads || []))
     card.setAttribute('private-fields', JSON.stringify(PRIVATE_FIELDS[state.lang]))
+    // F1 · purpose-bound delegation line (fields approved on this card).
+    card.setAttribute('delegation', String((spec.fields || []).length))
+    // F2 · consent diff against what this site already knows in this session.
+    if (spec.diff) card.setAttribute('diff', JSON.stringify(spec.diff))
+    else card.removeAttribute('diff')
+    // F3 · a remembered rejection reason changes this card.
+    if (spec.lastRule === 'too_much_info') {
+      card.setAttribute('last-rule', 'too_much_info')
+      card.setAttribute('field-count', String((spec.fields || []).length))
+    } else {
+      card.removeAttribute('last-rule')
+      card.removeAttribute('field-count')
+    }
     card.hidden = false
+  })
+}
+
+// F3 · rejection reason chips shown after Deny; the choice becomes a session rule.
+function askRejectionReason() {
+  return new Promise((resolve) => {
+    const chat = $('chat')
+    const box = el('div', 'msg system reject-box')
+    box.appendChild(el('div', '', T('reject.prompt')))
+    const row = el('div', 'reject-chips')
+    const options = [
+      { reason: 'too_much_info', label: T('reject.tooMuch') },
+      { reason: 'dont_send_to_site', label: T('reject.dontSend') },
+      { reason: 'not_now', label: T('reject.notNow') },
+    ]
+    for (const opt of options) {
+      const b = el('button', 'chip-btn', opt.label)
+      b.type = 'button'
+      b.addEventListener('click', () => {
+        box.remove()
+        resolve(opt.reason)
+      })
+      row.appendChild(b)
+    }
+    const skip = el('button', 'chip-btn skip', T('reject.skip'))
+    skip.type = 'button'
+    skip.addEventListener('click', () => {
+      box.remove()
+      resolve('')
+    })
+    row.appendChild(skip)
+    box.appendChild(row)
+    chat.appendChild(box)
+    chat.scrollTop = chat.scrollHeight
   })
 }
 
@@ -439,27 +495,61 @@ function setBusy(busy) {
 }
 
 // ---------------------------------------------------------------------------
-// the relay hop
+// the relay hop — runs in the BROWSER runtime (./runtime/care-runtime.js)
 // ---------------------------------------------------------------------------
 async function runHop(spec) {
   if (state.busy) return null
   setBusy(true)
   try {
-    const remembered = (state.session?.consents || []).some((c) => c.origin === spec.origin)
+    const session = state.session || { consents: [], rules: [], shared: {} }
+    const rules = session.rules || []
+    const siteRule = rules.find((r) => r.origin === spec.origin)
+    // Remembered = a session consent for THIS origin and THIS purpose (F1).
+    const remembered = (session.consents || []).some(
+      (c) => c.origin === spec.origin && (!c.purpose || c.purpose === spec.purpose),
+    )
+
+    let fields = [...(spec.fields || [])]
+    const lastRule = siteRule?.reason === 'too_much_info' ? 'too_much_info' : null
+    if (lastRule) {
+      // F3 · "too much information" → suggest fewer fields on the next card.
+      fields = applyRejectionRule({ reason: 'too_much_info', suggestedFields: fields }).fields
+    }
+
     let grantId = null
-    if (!remembered) {
+    if (siteRule?.reason === 'dont_send_to_site') {
+      // F3 · remembered "don't send to this site": no card; the hop is refused.
+    } else if (!remembered) {
       addMessage('system', T('chat.connecting', { label: spec.label }))
-      const detail = await askConsent(spec)
+      const previousFields = (session.shared && session.shared[spec.origin]) || []
+      const diff = computeConsentDiff({
+        previousFields,
+        requestedFields: fields,
+        neverSharedFields: PRIVATE_FIELDS[state.lang],
+      })
+      const reads = (spec.reads || [])
+        .filter((r) => !r.key || fields.includes(r.key))
+        .map((r) => ({
+          ...r,
+          chip: diff.newFields.includes(r.key) ? 'new' : diff.knownFields.includes(r.key) ? 'known' : undefined,
+        }))
+      const detail = await askConsent({ ...spec, fields, reads, diff, lastRule })
       if (detail.decision === 'deny') {
+        addMessage('system', T('chat.denied'))
+        const reason = await askRejectionReason()
         await api('/api/consent/decide', {
           sessionId: state.sessionId,
           origin: spec.origin,
           decision: 'deny',
+          reason,
           purpose: spec.purpose,
           request: spec.request,
           label: spec.label,
+          fields,
         })
-        addMessage('system', T('chat.denied'))
+        if (reason === 'too_much_info') addMessage('system', T('reject.tooMuchSaved'))
+        else if (reason === 'dont_send_to_site') addMessage('system', T('reject.dontSendSaved'))
+        else if (reason === 'not_now') addMessage('system', T('reject.notNowSaved'))
         await refreshAll()
         return null
       }
@@ -471,6 +561,7 @@ async function runHop(spec) {
         purpose: spec.purpose,
         request: spec.request,
         label: spec.label,
+        fields,
       })
       if (!decRes.json?.ok) {
         addMessage('error', T('chat.consentFailed', { error: friendly(decRes.json?.error) }))
@@ -482,24 +573,22 @@ async function runHop(spec) {
       addMessage('system', T('chat.remembered', { host: new URL(spec.origin).host }))
     }
 
-    const hopRes = await api('/api/relay/hop', {
+    const result = await careRuntime.runHop({
       sessionId: state.sessionId,
       origin: spec.origin,
       networkUrl: spec.origin + spec.networkPath,
       purpose: spec.purpose,
       request: spec.request,
-      fields: spec.fields,
+      fields,
       grantId: grantId || undefined,
-      label: spec.label,
       lang: state.lang,
     })
-    if (!hopRes.json?.ok) {
-      addMessage('error', T('chat.hopFailed', { error: friendly(hopRes.json?.error) }))
+    if (!result?.ok) {
+      addMessage('error', T('chat.hopFailed', { error: friendly(result?.error) }))
       await refreshAll()
       return null
     }
 
-    const result = hopRes.json
     state.lastFacts = result.facts || {}
     state.lastHop = { origin: spec.origin, label: spec.label, network: result.network, scope: result.consentScope }
     const byok = await maybeRephrase(result.reply)
@@ -529,8 +618,8 @@ function interactionReads() {
     .join(' · ')
   const fresh = cs.meds.find((m) => m.newlyPrescribed)
   return [
-    { label: T('reads.currentMeds'), value: current || T('reads.none') },
-    { label: T('reads.newMed'), value: fresh ? medLine(fresh) : T('reads.none') },
+    { key: 'meds', label: T('reads.currentMeds'), value: current || T('reads.none') },
+    { key: 'newMed', label: T('reads.newMed'), value: fresh ? medLine(fresh) : T('reads.none') },
   ]
 }
 
@@ -573,8 +662,8 @@ function clinicCheck() {
     purpose: T('purpose.clinicCheck'),
     request: T('request.clinicCheck'),
     reads: [
-      { label: T('reads.newPrescription'), value: fresh ? medLine(fresh) : T('reads.none') },
-      { label: T('reads.currentMeds'), value: current.map(medLine).join(' · ') },
+      { key: 'newMed', label: T('reads.newPrescription'), value: fresh ? medLine(fresh) : T('reads.none') },
+      { key: 'meds', label: T('reads.currentMeds'), value: current.map(medLine).join(' · ') },
     ],
     fields: ['meds', 'newMed'],
     after(_result, actions) {
@@ -595,7 +684,7 @@ function refillSlots() {
     label: entityLabel(cs.pharmacy),
     purpose: T('purpose.refill'),
     request: T('request.refill'),
-    reads: [{ label: T('reads.currentMeds'), value: cs.meds.map(medLine).join(' · ') }],
+    reads: [{ key: 'meds', label: T('reads.currentMeds'), value: cs.meds.map(medLine).join(' · ') }],
     fields: ['meds'],
     after(result, actions) {
       const slots = result.facts?.slots || []
@@ -758,12 +847,9 @@ async function runTamperSimulation() {
   setBusy(true)
   try {
     addMessage('system', T('tamper.intro'))
-    const r = await api('/api/integrity/tamper-simulate', {
-      sessionId: state.sessionId,
-      site: 'pharmacy',
-      artifact: 'manifest',
-    })
-    const j = r.json || {}
+    // The tamper simulation runs through the browser runtime's own loader:
+    // one peer file arrives altered in transit → SHA-256 pin mismatch → blocked.
+    const j = await careRuntime.simulateTamper({ sessionId: state.sessionId, site: 'pharmacy', artifact: 'manifest' })
     if (j.blocked) {
       addMessage(
         'error',
@@ -791,8 +877,7 @@ async function runInjectionDemo() {
   setBusy(true)
   try {
     addMessage('system', T('injection.intro'))
-    const r = await api('/api/injection/simulate', { sessionId: state.sessionId, lang: state.lang })
-    const j = r.json || {}
+    const j = await careRuntime.simulateInjection({ sessionId: state.sessionId, lang: state.lang })
     if (j.hiddenInstruction) addMessage('system', T('injection.hidden', { text: j.hiddenInstruction }))
     if (j.blocked) {
       addMessage(
@@ -871,6 +956,9 @@ async function main() {
   applyLanguage()
   await initSession()
   loadByok()
+  // The browser runtime is what executes hops (see ./runtime/care-runtime.js).
+  window.careRelayRuntime = careRuntime
+  document.body.dataset.runtime = 'browser'
   const linksRes = await api('/links.json')
   state.links = linksRes.json
   renderIntegrity()

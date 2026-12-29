@@ -8,6 +8,11 @@ import { fileURLToPath } from 'node:url'
 import { ACTION_ENDPOINTS } from '../shared/agents.mjs'
 import { INTEGRITY_ARTIFACTS, createIntegrityRecord, hashJson } from '../shared/integrity.mjs'
 import { validateAgentManifest, validateNetworkDefinition } from '../shared/policy.mjs'
+import { syncRuntimeLib } from './sync-runtime.mjs'
+
+// Keep sites/guardian/runtime/lib in sync with shared/*.mjs before anything is pinned.
+const synced = syncRuntimeLib()
+if (synced.length) console.log(`✓ runtime/lib synced: ${synced.join(', ')}`)
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SITES = ['guardian', 'pharmacy', 'clinic']

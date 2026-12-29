@@ -42,7 +42,7 @@
     "canonicalization": "sorted-keys-json-v1",
     "pinned_in": "sites/guardian/integrity.json",
     "sha256": {
-      "agent-manifest.json": "9d5188d45074ffd1c828e20abe9fa75d5c42d16dff5813038365a2ccdbb9b891",
+      "agent-manifest.json": "b828b5e4bcca121431ece91cf9007dadacc5cbc8505162af3356cebf7c5c7d70",
       "care_relay.network.json": "707dc2c535632bee4528c2e44f309f67663ed90d9c3bb80f0c32542860fd0f36"
     }
   },

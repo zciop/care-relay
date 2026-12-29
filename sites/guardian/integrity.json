@@ -6,7 +6,7 @@
   "artifacts": {
     "clinic/agent-manifest.json": "352d057c11c86ed273d256e8e1120e71b63e04627e9c0e236212cf837cb98265",
     "clinic/care_clinic.network.json": "cdaf13081a7f3e5e1edb18c72b362ef3d9c9b102a1291a17e32aac0ce2c79dfb",
-    "guardian/agent-manifest.json": "9d5188d45074ffd1c828e20abe9fa75d5c42d16dff5813038365a2ccdbb9b891",
+    "guardian/agent-manifest.json": "b828b5e4bcca121431ece91cf9007dadacc5cbc8505162af3356cebf7c5c7d70",
     "guardian/care_relay.network.json": "707dc2c535632bee4528c2e44f309f67663ed90d9c3bb80f0c32542860fd0f36",
     "pharmacy/agent-manifest.json": "9d3141d188338c9ebc0fda5c938df88fb4e6ce23a8ec3586d6dcd661e2b05c0d",
     "pharmacy/care_pharmacy.network.json": "fc44fd285a996ca1a53a4bee73c5088b5d838c69aee514de1a190f0b80975c92"
