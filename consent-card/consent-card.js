@@ -78,7 +78,7 @@ const TEXT = {
     diffSummary: (nw, kn, nv) => `New this time: ${nw} · Already shared with this site: ${kn} · Never shared: ${nv}`,
     diffNew: 'New',
     diffKnown: 'Already shared',
-    lastRuleTooMuch: (n) => `Last time you said: too much information → sending ${n} fields only.`,
+    lastRuleTooMuch: (n) => `Last time you said: too much information → sending ${n} field${Number(n) === 1 ? '' : 's'} only.`,
   },
 }
 
