@@ -962,6 +962,28 @@ async function runTamperSimulation() {
 // ---------------------------------------------------------------------------
 // v3 · real on-disk drift → semantic diff → re-consent card
 // ---------------------------------------------------------------------------
+// Elide the shared prefix/suffix so the CHANGED segment is visible even when the
+// change sits at the end of a long description (a plain slice(0, 80) showed two
+// identical-looking strings).
+function elidedChange(before, after, ctx = 26) {
+  const a = String(before ?? '')
+  const b = String(after ?? '')
+  let p = 0
+  while (p < a.length && p < b.length && a[p] === b[p]) p++
+  let s = 0
+  while (s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++
+  const preStart = Math.max(0, p - ctx)
+  const sufEnd = Math.min(a.length, a.length - s + ctx)
+  const prefix = (preStart > 0 ? '…' : '') + a.slice(preStart, p)
+  const suffix = a.slice(a.length - s, sufEnd) + (sufEnd < a.length ? '…' : '')
+  return {
+    prefix,
+    suffix,
+    removed: a.slice(p, a.length - s) || T('drift.empty'),
+    added: b.slice(p, b.length - s) || T('drift.empty'),
+  }
+}
+
 function renderReconsent(drift) {
   state.driftPending = drift
   const box = $('reconsentCard')
@@ -969,8 +991,20 @@ function renderReconsent(drift) {
   list.innerHTML = ''
   for (const d of drift.diff || []) {
     const li = el('li', '')
-    li.appendChild(el('code', '', d.path))
-    li.appendChild(document.createTextNode(`: “${String(d.before || '').slice(0, 80)}” → “${String(d.after || '').slice(0, 80)}”`))
+    li.appendChild(el('code', 'diff-path', d.path))
+    const { prefix, suffix, removed, added } = elidedChange(d.before, d.after)
+    const beforeLine = el('div', 'diff-line diff-before')
+    beforeLine.appendChild(el('span', 'diff-tag', T('drift.before')))
+    beforeLine.appendChild(el('span', 'diff-ctx', prefix))
+    beforeLine.appendChild(el('del', '', removed))
+    beforeLine.appendChild(el('span', 'diff-ctx', suffix))
+    const afterLine = el('div', 'diff-line diff-after')
+    afterLine.appendChild(el('span', 'diff-tag', T('drift.after')))
+    afterLine.appendChild(el('span', 'diff-ctx', prefix))
+    afterLine.appendChild(el('ins', '', added))
+    afterLine.appendChild(el('span', 'diff-ctx', suffix))
+    li.append(beforeLine, afterLine)
+    li.title = `${d.before} → ${d.after}`
     list.appendChild(li)
   }
   box.hidden = false

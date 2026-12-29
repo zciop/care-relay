@@ -1,7 +1,7 @@
-// Care Relay v3 — consent receipt, card JSON, real drift + re-consent (T1–T18).
+// Care Relay v3 — consent receipt, card JSON, real drift + re-consent (T1–T19).
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { cpSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -717,4 +717,27 @@ test('T18 server /api/relay/hop attaches a receipt and succeeds; GET /api/receip
     assert.equal(keyDoc.json.kid, relay.receiptKeys.kid)
     assert.equal(keyDoc.json.issuer, guardian)
   })
+})
+
+test('T19 Keep blocking restores the EXACT original bytes (not just JSON-equal) — git stays clean', async () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'care-relay-drift-bytes-'))
+  const dataDir = mkdtempSync(join(tmpdir(), 'care-relay-drift-bytes-data-'))
+  cpSync(join(root, 'sites'), join(tmpRoot, 'sites'), { recursive: true })
+  try {
+    const file = join(tmpRoot, 'sites', 'pharmacy', 'agent-manifest.json')
+    const original = readFileSync(file, 'utf8')
+    const applied = await applyDrift({ root: tmpRoot, dataDir, site: 'pharmacy' })
+    assert.equal(applied.ok, true)
+    // On disk the file really changed (formatted JSON with the appended change).
+    assert.notEqual(readFileSync(file, 'utf8'), original)
+    assert.match(readFileSync(file, 'utf8'), /2026-12-29 revision/)
+    // Keep blocking → byte-identical original back on disk.
+    const restored = restoreDrift({ root: tmpRoot, dataDir })
+    assert.equal(restored.ok, true)
+    assert.equal(readFileSync(file, 'utf8'), original)
+    assert.equal(existsSync(`${file}.drift.bak`), false)
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true })
+    rmSync(dataDir, { recursive: true, force: true })
+  }
 })

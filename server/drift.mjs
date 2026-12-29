@@ -101,7 +101,10 @@ export async function applyDrift({ root, dataDir, site = 'pharmacy', change = DR
   const file = join(root, 'sites', siteName, 'agent-manifest.json')
   const backup = `${file}.drift.bak`
   if (!existsSync(file)) return { ok: false, error: 'artifact_missing' }
-  const beforeDoc = readJson(file)
+  // Keep the ORIGINAL bytes for the backup, so "Keep blocking" puts the file
+  // back exactly as it was (git status stays clean, not just JSON-equal).
+  const originalText = readFileSync(file, 'utf8')
+  const beforeDoc = JSON.parse(originalText)
   const beforeSha = await hashJson(beforeDoc)
   const afterDoc = JSON.parse(JSON.stringify(beforeDoc))
   const target = resolvePath(afterDoc, field)
@@ -109,7 +112,7 @@ export async function applyDrift({ root, dataDir, site = 'pharmacy', change = DR
   target.parent[target.key] = `${target.parent[target.key]}${String(change?.append ?? DRIFT_DEFAULT_CHANGE.append)}`
   const afterSha = await hashJson(afterDoc)
 
-  writeFileSync(backup, JSON.stringify(beforeDoc, null, 2) + '\n')
+  writeFileSync(backup, originalText)
   writeFileSync(file, JSON.stringify(afterDoc, null, 2) + '\n')
 
   let pinned = ''
