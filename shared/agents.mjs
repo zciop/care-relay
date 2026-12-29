@@ -137,11 +137,12 @@ export async function runPeerAgent({ networkName, network, request = '', context
     const parts = []
     const facts = {}
     if (doInteraction) {
-      const res = await callAction('pharmacy_check_interactions', {
-        meds: context.meds || [],
-        newMed: context.newMed || null,
-        lang,
-      })
+      // v3: send only the fields that were approved on the card — a field
+      // outside the receipt's `fld` list is refused by the peer (403).
+      const interactionArgs = { lang }
+      if ('meds' in context) interactionArgs.meds = context.meds || []
+      if ('newMed' in context) interactionArgs.newMed = context.newMed || null
+      const res = await callAction('pharmacy_check_interactions', interactionArgs)
       actionsCalled.push('check_interactions')
       facts.findings = res.findings || []
       facts.interactionSummary = res.summary || ''
@@ -174,12 +175,10 @@ export async function runPeerAgent({ networkName, network, request = '', context
   }
 
   if (networkName === 'care_clinic') {
-    const res = await callAction('clinic_request_prescriber_check', {
-      meds: context.meds || [],
-      newMed: context.newMed || null,
-      question: s,
-      lang,
-    })
+    const clinicArgs = { question: s, lang }
+    if ('meds' in context) clinicArgs.meds = context.meds || []
+    if ('newMed' in context) clinicArgs.newMed = context.newMed || null
+    const res = await callAction('clinic_request_prescriber_check', clinicArgs)
     actionsCalled.push('request_prescriber_check')
     return {
       reply: res.reply,

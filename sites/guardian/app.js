@@ -13,6 +13,7 @@
 import { STRINGS, detectLang, t } from './i18n.js'
 import { createCareRuntime } from './runtime/care-runtime.js'
 import { applyRejectionRule, computeConsentDiff } from './runtime/lib/policy.mjs'
+import { buildConsentCardJson, validateCardJson } from './runtime/lib/card-json.mjs'
 
 const careRuntime = createCareRuntime()
 
@@ -35,6 +36,8 @@ const state = {
   pendingConfirm: null,
   lastFacts: null,
   lastHop: null,
+  lastCard: null,
+  driftPending: null,
   busy: false,
 }
 
@@ -161,7 +164,7 @@ function setLang(lang) {
 // ---------------------------------------------------------------------------
 function askConsent(spec) {
   return new Promise((resolve) => {
-    state.pendingConsent = { resolve }
+    state.pendingConsent = { resolve, card: spec.card || null }
     const card = $('consentCard')
     card.setAttribute('lang', state.lang)
     card.setAttribute('origin', new URL(spec.origin).host)
@@ -183,6 +186,10 @@ function askConsent(spec) {
       card.removeAttribute('last-rule')
       card.removeAttribute('field-count')
     }
+    // v3 · the minimal Consent Card JSON: shown by the component, hashed into
+    // the card's `hash`, posted with the decision and bound into the receipt.
+    if (spec.card) card.setAttribute('card', JSON.stringify(spec.card))
+    else card.removeAttribute('card')
     card.hidden = false
   })
 }
@@ -486,6 +493,7 @@ function setBusy(busy) {
     'chatSend',
     'btnVerifyIntegrity',
     'btnTamper',
+    'btnDrift',
     'btnInjection',
   ]) {
     const b = $(id)
@@ -533,11 +541,48 @@ async function runHop(spec) {
           ...r,
           chip: diff.newFields.includes(r.key) ? 'new' : diff.knownFields.includes(r.key) ? 'known' : undefined,
         }))
-      const detail = await askConsent({ ...spec, fields, reads, diff, lastRule })
+      // v3 · Consent Card minimal JSON (14 required fields + hash).
+      const networkName = String(spec.networkPath || '').replace(/^\//, '')
+      const cardObj = await buildConsentCardJson({
+        id: `cc_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
+        session: state.sessionId,
+        createdAt: new Date().toISOString(),
+        origin: spec.origin,
+        host: new URL(spec.origin).host,
+        network: networkName,
+        purpose: spec.purpose,
+        requestText: spec.request,
+        fields,
+        reads,
+        neverShared: PRIVATE_FIELDS[state.lang],
+        diff: { new: diff.summary.new, already_shared: diff.summary.alreadyShared, never_shared: diff.summary.neverShared },
+        scopeKind: 'allow-once',
+        ttl: 1800,
+        lastRule: lastRule ? { reason: 'too_much_info', from: (spec.fields || []).length, to: fields.length } : null,
+      })
+      const detail = await askConsent({ ...spec, fields, reads, diff, lastRule, card: cardObj })
       if (detail.decision === 'deny') {
         addMessage('system', T('chat.denied'))
         const reason = await askRejectionReason()
-        await api('/api/consent/decide', {
+        const deniedCard = await buildConsentCardJson({
+          id: cardObj.id,
+          session: state.sessionId,
+          createdAt: cardObj.created_at,
+          origin: spec.origin,
+          host: new URL(spec.origin).host,
+          network: networkName,
+          purpose: spec.purpose,
+          requestText: spec.request,
+          fields,
+          reads,
+          neverShared: PRIVATE_FIELDS[state.lang],
+          diff: { new: diff.summary.new, already_shared: diff.summary.alreadyShared, never_shared: diff.summary.neverShared },
+          scopeKind: 'deny',
+          ttl: 0,
+          lastRule: cardObj.last_rule,
+          denial: { reason: reason || null, rule_saved: reason !== 'not_now' && Boolean(reason) },
+        })
+        const denyRes = await api('/api/consent/decide', {
           sessionId: state.sessionId,
           origin: spec.origin,
           decision: 'deny',
@@ -546,7 +591,12 @@ async function runHop(spec) {
           request: spec.request,
           label: spec.label,
           fields,
+          card: deniedCard,
         })
+        if (denyRes.json?.ok && denyRes.json.cardHash === deniedCard.hash) {
+          deniedCard.denial = { ...deniedCard.denial, audit_chain: { seq: denyRes.json.auditSeq, chain_valid: true } }
+          state.lastCard = deniedCard
+        }
         if (reason === 'too_much_info') addMessage('system', T('reject.tooMuchSaved'))
         else if (reason === 'dont_send_to_site') addMessage('system', T('reject.dontSendSaved'))
         else if (reason === 'not_now') addMessage('system', T('reject.notNowSaved'))
@@ -554,6 +604,24 @@ async function runHop(spec) {
         return null
       }
       const decision = detail.decision === 'allow-session' ? 'allow-session' : 'allow-once'
+      const decidedCard = await buildConsentCardJson({
+        id: cardObj.id,
+        session: state.sessionId,
+        createdAt: cardObj.created_at,
+        origin: spec.origin,
+        host: new URL(spec.origin).host,
+        network: networkName,
+        purpose: spec.purpose,
+        requestText: spec.request,
+        fields,
+        reads,
+        neverShared: PRIVATE_FIELDS[state.lang],
+        diff: { new: diff.summary.new, already_shared: diff.summary.alreadyShared, never_shared: diff.summary.neverShared },
+        scopeKind: decision === 'allow-session' ? 'allow-session' : 'allow-once',
+        ttl: 1800,
+        lastRule: cardObj.last_rule,
+        grant: { id: null, used: false },
+      })
       const decRes = await api('/api/consent/decide', {
         sessionId: state.sessionId,
         origin: spec.origin,
@@ -562,11 +630,17 @@ async function runHop(spec) {
         request: spec.request,
         label: spec.label,
         fields,
+        card: decidedCard,
       })
       if (!decRes.json?.ok) {
         addMessage('error', T('chat.consentFailed', { error: friendly(decRes.json?.error) }))
         await refreshAll()
         return null
+      }
+      if (decRes.json.cardHash === decidedCard.hash) {
+        decidedCard.grant = { id: decRes.json.grantId || null, used: false }
+        decidedCard.audit_chain = { seq: decRes.json.auditSeq, chain_valid: true }
+        state.lastCard = decidedCard
       }
       if (decision === 'allow-once') grantId = decRes.json.grantId
     } else {
@@ -599,6 +673,19 @@ async function runHop(spec) {
       byok.text,
       byok.used ? T('byok.note') : '',
     )
+    // v3 · receipt badge: the peer verified this receipt at its own door.
+    if (result.receipt) {
+      const badge = el(
+        'div',
+        'receipt-badge',
+        T('receipt.badge', {
+          jti: result.receipt.jti,
+          fld: (result.receipt.fld || []).join(', '),
+          site: spec.label,
+        }),
+      )
+      bubble.div.insertBefore(badge, bubble.actions)
+    }
     spec.after?.(result, bubble.actions)
     await refreshAll()
     return result
@@ -872,6 +959,95 @@ async function runTamperSimulation() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// v3 · real on-disk drift → semantic diff → re-consent card
+// ---------------------------------------------------------------------------
+function renderReconsent(drift) {
+  state.driftPending = drift
+  const box = $('reconsentCard')
+  const list = $('reconsentDiff')
+  list.innerHTML = ''
+  for (const d of drift.diff || []) {
+    const li = el('li', '')
+    li.appendChild(el('code', '', d.path))
+    li.appendChild(document.createTextNode(`: “${String(d.before || '').slice(0, 80)}” → “${String(d.after || '').slice(0, 80)}”`))
+    list.appendChild(li)
+  }
+  box.hidden = false
+}
+
+async function runDriftDemo() {
+  if (state.busy) return
+  const ok = await confirmWrite({
+    title: T('security.drift'),
+    sub: T('drift.intro'),
+    actionName: 'integrity_drift',
+    args: { site: 'pharmacy', confirmed: true },
+  })
+  if (!ok) {
+    addMessage('system', T('write.pickupCancelled'))
+    return
+  }
+  setBusy(true)
+  try {
+    addMessage('system', T('drift.intro'))
+    const r = await api('/api/integrity/drift', { confirmed: true, site: 'pharmacy', sessionId: state.sessionId })
+    if (!r.json?.ok) {
+      addMessage('error', T('tamper.notBlocked'))
+      return
+    }
+    addMessage(
+      'error',
+      T('tamper.blocked', {
+        artifact: r.json.artifact,
+        expected: String(r.json.pinned || '').slice(0, 12),
+        actual: String(r.json.afterSha || '').slice(0, 12),
+        audit: r.json.auditSeq,
+      }),
+    )
+    renderReconsent(r.json)
+    await refreshAll()
+  } finally {
+    setBusy(false)
+  }
+}
+
+async function approveDriftNow() {
+  if (state.busy) return
+  setBusy(true)
+  try {
+    const r = await api('/api/integrity/drift/approve', { confirmed: true, sessionId: state.sessionId })
+    if (r.json?.ok) {
+      addMessage('system', T('drift.approved'))
+      $('reconsentCard').hidden = true
+      state.driftPending = null
+    } else {
+      addMessage('error', T('integrity.failed'))
+    }
+    await refreshAll()
+  } finally {
+    setBusy(false)
+  }
+}
+
+async function keepBlockingDrift() {
+  if (state.busy) return
+  setBusy(true)
+  try {
+    const r = await api('/api/integrity/drift/restore', { sessionId: state.sessionId })
+    if (r.json?.ok) {
+      addMessage('system', T('drift.restored'))
+      $('reconsentCard').hidden = true
+      state.driftPending = null
+    } else {
+      addMessage('error', T('integrity.failed'))
+    }
+    await refreshAll()
+  } finally {
+    setBusy(false)
+  }
+}
+
 async function runInjectionDemo() {
   if (state.busy) return
   setBusy(true)
@@ -924,6 +1100,9 @@ $('btnRefill').addEventListener('click', () => refillSlots())
 $('btnNote').addEventListener('click', () => noteDraft())
 $('btnVerifyIntegrity').addEventListener('click', () => verifyIntegrityNow(true))
 $('btnTamper').addEventListener('click', () => runTamperSimulation())
+$('btnDrift').addEventListener('click', () => runDriftDemo())
+$('driftApprove').addEventListener('click', () => approveDriftNow())
+$('driftKeep').addEventListener('click', () => keepBlockingDrift())
 $('btnInjection').addEventListener('click', () => runInjectionDemo())
 for (const b of document.querySelectorAll('[data-lang-btn]')) {
   b.addEventListener('click', () => setLang(b.getAttribute('data-lang-btn')))
@@ -948,6 +1127,8 @@ $('resetSession').addEventListener('click', async () => {
   $('chat').innerHTML = ''
   addMessage('system', T('chat.resetDone'))
   $('integrityNote').hidden = true
+  $('reconsentCard').hidden = true
+  state.driftPending = null
   await refreshAll()
 })
 

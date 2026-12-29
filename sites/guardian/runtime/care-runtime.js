@@ -26,13 +26,20 @@ import {
   filterForwardContext,
   normalizeOrigin,
   sanitizeRequestText,
+  sha256,
   validateAgentManifest,
   validateNetworkDefinition,
 } from './lib/policy.mjs'
 import { verifyHash } from './lib/integrity.mjs'
 import { ACTION_ENDPOINTS, runPeerAgent } from './lib/agents.mjs'
+import {
+  RECEIPT_HEADER,
+  RECEIPT_ERRORS,
+  checkReceiptClaims,
+  parseReceipt,
+} from './lib/receipt.mjs'
 
-export const RUNTIME_VERSION = '1.0.0'
+export const RUNTIME_VERSION = '1.1.0'
 export const RUNTIME_FILE = './runtime/care-runtime.js'
 export const SITE_BY_NETWORK = { care_pharmacy: 'pharmacy', care_clinic: 'clinic' }
 
@@ -60,7 +67,7 @@ export function createCareRuntime({
   auditUrl = '/api/audit/event',
   now = () => new Date(),
 } = {}) {
-  const stats = { hops: 0, blocked: 0, errors: 0, integrityChecks: 0, lastHopAt: null }
+  const stats = { hops: 0, blocked: 0, errors: 0, integrityChecks: 0, receiptsIssued: 0, lastHopAt: null }
 
   function fetchWithTimeout(url, init = {}) {
     const timeout = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(timeoutMs) : undefined
@@ -83,11 +90,15 @@ export function createCareRuntime({
   }
 
   async function postJson(url, body, errorCode = 'network_error') {
+    return postJsonWithHeaders(url, body, {}, errorCode)
+  }
+
+  async function postJsonWithHeaders(url, body, headers = {}, errorCode = 'network_error') {
     let res
     try {
       res = await fetchWithTimeout(url, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...headers },
         body: JSON.stringify(body),
       })
     } catch {
@@ -237,12 +248,14 @@ export function createCareRuntime({
     }
 
     // 3. Consent: session consent (origin + purpose) or a single-use / delegated grant.
+    //    The request sentence goes along so the guardian can mint the receipt.
     const authRes = await postJson(authorizeUrl, {
       sessionId,
       origin: policy.origin,
       grantId,
       purpose,
       fields: sly.fields,
+      request: check.text,
     })
     const auth = authRes.json || {}
     if (!authRes.json?.ok) {
@@ -259,14 +272,63 @@ export function createCareRuntime({
       })
     }
 
+    // 3-b. Receipt: fail closed unless the guardian returned one and every
+    //      claim matches what THIS hop is about to send. (Signature checking is
+    //      the peer's job — here we only refuse to leave with a mismatched receipt.)
+    const receipt = auth.receipt || ''
+    if (!receipt) {
+      return failed({
+        code: RECEIPT_ERRORS.required,
+        status: 403,
+        network: policy.networkName,
+        extra: { origin: policy.origin },
+      })
+    }
+    const parsedReceipt = parseReceipt(receipt)
+    if (!parsedReceipt.ok) {
+      return failed({ code: RECEIPT_ERRORS.invalid, status: 401, network: policy.networkName, extra: { origin: policy.origin } })
+    }
+    const claims = parsedReceipt.claims
+    const claimsOk = checkReceiptClaims(
+      claims,
+      {
+        aud: policy.origin,
+        net: policy.networkName,
+        pur: auth.purpose || purpose,
+        req: sha256(check.text),
+        fld: [...sly.fields].sort(),
+        nowMs: now().getTime(),
+      },
+      now().getTime(),
+    )
+    if (!claimsOk.ok) {
+      return failed({
+        code: claimsOk.error,
+        status: claimsOk.status || 403,
+        network: policy.networkName,
+        extra: { origin: policy.origin, expected: { aud: policy.origin, net: policy.networkName } },
+      })
+    }
+    stats.receiptsIssued++
+
     // 4–6. Load + verify the peer network in this browser, then run its front agent.
     try {
       const loaded = await loadPeerNetwork(policy.origin, policy.networkName, { pins })
       const callAction = async (action, args) => {
         const endpoint = ACTION_ENDPOINTS[action]
         if (!endpoint) throw new RuntimeError('unknown_peer_tool', 502)
-        const r = await postJson(`${policy.origin}${endpoint}`, args || {}, 'peer_unavailable')
-        if (r.status < 200 || r.status >= 300) throw new RuntimeError('peer_action_failed', 502)
+        const r = await postJsonWithHeaders(
+          `${policy.origin}${endpoint}`,
+          args || {},
+          { [RECEIPT_HEADER]: receipt },
+          'peer_unavailable',
+        )
+        if (r.status < 200 || r.status >= 300) {
+          const peerError = r.json?.error || 'peer_action_failed'
+          throw new RuntimeError(peerError, r.status || 502, {
+            ...(r.json?.outside ? { outside: r.json.outside, allowed: r.json.allowed } : {}),
+          })
+        }
         return r.json
       }
       const result = await runPeerAgent({
@@ -300,6 +362,14 @@ export function createCareRuntime({
         fields: sly.fields,
         consentScope: auth.scope,
         parentGrantId: auth.parentGrantId || null,
+        receipt: {
+          jti: claims.jti,
+          fld: claims.fld,
+          pur: claims.pur,
+          sc: claims.sc,
+          ch: claims.ch,
+          verified: true,
+        },
         auditSeq,
         runtime: 'browser',
         integrity: {

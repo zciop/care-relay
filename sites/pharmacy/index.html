@@ -54,7 +54,7 @@
         <li><code>POST /api/check-interactions</code> — 승인된 <code>meds</code>·<code>newMed</code>로 상호작용 확인</li>
         <li><code>POST /api/list-pickup-slots</code> — 다음 조제일과 수령 가능 시간</li>
       </ul>
-      <button id="testBtn" type="button">이 약국 액션 직접 호출해 보기 (읽기)</button>
+      <button id="testBtn" type="button">영수증 없이 직접 호출해 보기 (문 앞 확인)</button>
       <pre id="testOut" hidden></pre>
     </div>
 
@@ -91,8 +91,13 @@
       })
     })
     const out = document.getElementById('testOut')
+    const data = await res.json().catch(() => ({}))
     out.hidden = false
-    out.textContent = JSON.stringify(await res.json(), null, 2)
+    if (res.status === 403 && data.error === 'consent_receipt_required') {
+      out.textContent = `403 consent_receipt_required — 이 약국은 동의 영수증(x-care-consent)이 붙은 요청에만 답해요. 보호자 대시보드에서 카드를 승인하면 그 카드에서 발급된 영수증이 함께 옵니다.\n\n` + JSON.stringify(data, null, 2)
+    } else {
+      out.textContent = JSON.stringify(data, null, 2)
+    }
   })
 })()
 </script>

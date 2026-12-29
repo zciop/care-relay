@@ -4,6 +4,8 @@
 //   shared/integrity.mjs → sites/guardian/runtime/lib/integrity.mjs
 //   shared/agents.mjs    → sites/guardian/runtime/lib/agents.mjs
 //   shared/data.mjs      → sites/guardian/runtime/lib/data.mjs
+//   shared/receipt.mjs   → sites/guardian/runtime/lib/receipt.mjs
+//   shared/card-json.mjs → sites/guardian/runtime/lib/card-json.mjs
 //
 // Why copies: the guardian folder is served on its own origin (statically in
 // production), so everything the browser runtime imports must live inside
@@ -14,7 +16,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-export const RUNTIME_LIB_FILES = ['policy.mjs', 'integrity.mjs', 'agents.mjs', 'data.mjs']
+export const RUNTIME_LIB_FILES = ['policy.mjs', 'integrity.mjs', 'agents.mjs', 'data.mjs', 'receipt.mjs', 'card-json.mjs']
 
 export function syncRuntimeLib(root = resolve(dirname(fileURLToPath(import.meta.url)), '..')) {
   const dest = join(root, 'sites', 'guardian', 'runtime', 'lib')

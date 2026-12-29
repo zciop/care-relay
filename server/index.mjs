@@ -33,6 +33,17 @@ import {
   validateNetworkDefinition,
 } from '../shared/policy.mjs'
 import { hashJson, INTEGRITY_ARTIFACTS, verifyHash } from '../shared/integrity.mjs'
+import {
+  RECEIPT_HEADER,
+  buildReceiptClaims,
+  encodeReceipt,
+  receiptSigningInput,
+  sessionHash,
+} from '../shared/receipt.mjs'
+import { cardHashOf, validateCardJson } from '../shared/card-json.mjs'
+import { loadOrCreateReceiptKeys } from './receipt-keys.mjs'
+import { createReceiptLog, createReceiptVerifier, verifyPeerReceipt } from './receipt-verify.mjs'
+import { applyDrift, approveDrift, readDriftState, restoreDrift } from './drift.mjs'
 import { createRelayStore } from './store.mjs'
 
 export const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -52,7 +63,7 @@ const MIME = {
 const CORS = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, POST, OPTIONS',
-  'access-control-allow-headers': 'content-type',
+  'access-control-allow-headers': 'content-type, x-care-consent',
   'access-control-max-age': '600',
 }
 
@@ -180,7 +191,9 @@ export async function startRelayServers({
   timeoutMs = Number(env.PEER_TIMEOUT_MS || 3500),
   registry = createConsentRegistry(),
   now = () => new Date(),
+  rootDir = ROOT_DIR,
 } = {}) {
+  const sitesDir = join(rootDir, 'sites')
   // Production switches (local defaults keep the single-process 3-port demo):
   //   SITE_ROLE=guardian|pharmacy|clinic → this instance starts ONLY that site
   //   PORT                              → the PaaS-assigned port for that one site
@@ -207,15 +220,102 @@ export async function startRelayServers({
 
   const store = createRelayStore({ dataDir })
   const origins = { guardian: '', pharmacy: '', clinic: '' }
+  // ---- v3: consent receipts (Ed25519, minted only by guardian) ------------
+  const receiptKeys = loadOrCreateReceiptKeys({ dataDir, env })
+  const receiptLog = { pharmacy: createReceiptLog(), clinic: createReceiptLog() }
+  const receipts = new Map() // jti -> { jti, aud, exp, sc, sidHash, cardHash }
+  let receiptSeq = 0
+  const extraIssuers = String(env.ALLOWED_RECEIPT_ISSUERS || '')
+    .split(',')
+    .map((x) => normalizeOrigin(x))
+    .filter(Boolean)
+  let receiptVerifier = null
+  let revocationCache = { at: 0, set: new Set() }
+
+  function verifierForPeer() {
+    if (!receiptVerifier) {
+      const guardianOrigin = origins.guardian || publicOrigins.guardian || `http://${advertiseHost}:${guardianPort}`
+      receiptVerifier = createReceiptVerifier({
+        guardianOrigin,
+        allowedIssuers: extraIssuers.length ? extraIssuers : null,
+        sameProcessKey: shouldStart('guardian') ? { kid: receiptKeys.kid, jwk: receiptKeys.publicJwk } : null,
+        fetchImpl,
+        timeoutMs,
+        now: () => now().getTime(),
+      })
+    }
+    return receiptVerifier
+  }
+
+  async function revocationsSet() {
+    if (shouldStart('guardian')) {
+      return new Set(registry.listRevocations(now().getTime()).map((r) => r.sidHash))
+    }
+    // Separately deployed peer: fetch the guardian's revocation list (5 s cache).
+    // On failure an empty set is used; receipts are short-lived (exp <= 30 min).
+    const t = now().getTime()
+    if (t - revocationCache.at < 5000) return revocationCache.set
+    try {
+      const iss = origins.guardian || publicOrigins.guardian
+      const res = await fetchImpl(`${iss}/.well-known/consent-revocation.json`, { signal: AbortSignal.timeout(timeoutMs) })
+      if (!res.ok) throw new Error('revocation_unavailable')
+      const doc = await res.json()
+      revocationCache = { at: t, set: new Set((doc.revoked || []).map((r) => r.sidHash)) }
+    } catch {
+      revocationCache = { at: t, set: new Set() }
+    }
+    return revocationCache.set
+  }
+
+  /** The single place where a receipt is minted. Returns { receipt, claims }. */
+  function siteNameForOrigin(origin) {
+    const o = normalizeOrigin(origin)
+    for (const name of ['pharmacy', 'clinic']) {
+      if (origins[name] && normalizeOrigin(origins[name]) === o) return name
+    }
+    return null
+  }
+
+  function mintReceipt({ sessionId, auth, requestText, purpose = '' }) {
+    const siteName = siteNameForOrigin(auth.origin)
+    const nowDate = now()
+    const claims = buildReceiptClaims({
+      jti: `cr_${nowDate.getTime()}_${++receiptSeq}`,
+      sessionHash: sessionHash(sha256, sessionId),
+      iss: origins.guardian,
+      aud: normalizeOrigin(auth.origin),
+      network: siteName ? NETWORK_BY_SITE[siteName] : '',
+      purpose: auth.purpose || purpose,
+      requestText,
+      fields: auth.fields || [],
+      scope: auth.scope,
+      cardHash: auth.cardHash || '',
+      iat: nowDate.getTime(),
+      exp: auth.expiresAt || nowDate.getTime() + 30 * 60 * 1000,
+      sha256Hex: sha256,
+    })
+    const receipt = encodeReceipt(claims, receiptKeys.sign(receiptSigningInput(claims)))
+    receipts.set(claims.jti, {
+      jti: claims.jti,
+      aud: claims.aud,
+      exp: claims.exp,
+      sc: claims.sc,
+      sidHash: claims.sid,
+      cardHash: claims.ch,
+      at: nowDate.toISOString(),
+    })
+    return { receipt, claims }
+  }
+
   // Sites this instance does not start still need an advertised origin for
   // allowed_peers / links / the guardian network text.
   for (const name of SITE_NAMES) {
     if (!shouldStart(name)) origins[name] = publicOrigins[name] || `http://${advertiseHost}:${portFor(name)}`
   }
   const sites = {
-    guardian: { dir: join(SITES_DIR, 'guardian'), server: null, port: 0 },
-    pharmacy: { dir: join(SITES_DIR, 'pharmacy'), server: null, port: 0 },
-    clinic: { dir: join(SITES_DIR, 'clinic'), server: null, port: 0 },
+    guardian: { dir: join(sitesDir, 'guardian'), server: null, port: 0 },
+    pharmacy: { dir: join(sitesDir, 'pharmacy'), server: null, port: 0 },
+    clinic: { dir: join(sitesDir, 'clinic'), server: null, port: 0 },
   }
 
   const guardianBaseManifest = JSON.parse(readFileSync(join(sites.guardian.dir, 'agent-manifest.json'), 'utf8'))
@@ -269,7 +369,7 @@ export async function startRelayServers({
   // ---------------------------------------------------------------- pharmacy
   sites.pharmacy.server = createSiteServer({
     siteDir: sites.pharmacy.dir,
-    handler: ({ method, path, res, body }) => {
+    handler: async ({ req, method, path, res, body }) => {
       if (method === 'GET' && path === '/agent-manifest.json' && tamperOnce.pharmacy?.artifact === 'manifest') {
         const tampered = tamperOnce.pharmacy.body
         tamperOnce.pharmacy = null
@@ -290,12 +390,48 @@ export async function startRelayServers({
         return true
       }
       if (method === 'POST' && path === '/api/check-interactions') {
+        const gate = await verifyPeerReceipt({
+          req,
+          endpoint: 'check-interactions',
+          body,
+          expectedOrigin: origins.pharmacy,
+          network: 'care_pharmacy',
+          allowedDataKeys: ['meds', 'newMed'],
+          verifier: verifierForPeer(),
+          revocations: revocationsSet,
+          receiptLog: receiptLog.pharmacy,
+          now,
+        })
+        if (!gate.ok) {
+          sendJson(res, gate.status, { ok: false, error: gate.error, ...gate.extra })
+          return true
+        }
         const result = checkInteractions(body?.meds || [], body?.newMed || null, { lang: body?.lang })
-        sendJson(res, 200, { ok: true, ...result })
+        sendJson(res, 200, { ok: true, ...result, receipt: gate.receipt })
         return true
       }
       if (method === 'POST' && path === '/api/list-pickup-slots') {
-        sendJson(res, 200, { ok: true, ...listPickupSlots() })
+        const gate = await verifyPeerReceipt({
+          req,
+          endpoint: 'list-pickup-slots',
+          body,
+          expectedOrigin: origins.pharmacy,
+          network: 'care_pharmacy',
+          allowedDataKeys: [],
+          verifier: verifierForPeer(),
+          revocations: revocationsSet,
+          receiptLog: receiptLog.pharmacy,
+          now,
+        })
+        if (!gate.ok) {
+          sendJson(res, gate.status, { ok: false, error: gate.error, ...gate.extra })
+          return true
+        }
+        sendJson(res, 200, { ok: true, ...listPickupSlots(), receipt: gate.receipt })
+        return true
+      }
+      if (method === 'GET' && path === '/api/receipt-log') {
+        sendJson(res, 200, { ok: true, entries: receiptLog.pharmacy.entries.slice(-20) })
         return true
       }
       return false
@@ -309,7 +445,7 @@ export async function startRelayServers({
   // ------------------------------------------------------------------ clinic
   sites.clinic.server = createSiteServer({
     siteDir: sites.clinic.dir,
-    handler: ({ method, path, res, body }) => {
+    handler: async ({ req, method, path, res, body }) => {
       if (method === 'GET' && path === '/agent-manifest.json' && tamperOnce.clinic?.artifact === 'manifest') {
         const tampered = tamperOnce.clinic.body
         tamperOnce.clinic = null
@@ -330,8 +466,30 @@ export async function startRelayServers({
         return true
       }
       if (method === 'POST' && path === '/api/request-prescriber-check') {
+        const question = typeof body?.question === 'string' && body.question.trim() ? body.question : undefined
+        const gate = await verifyPeerReceipt({
+          req,
+          endpoint: 'request-prescriber-check',
+          body,
+          expectedOrigin: origins.clinic,
+          network: 'care_clinic',
+          allowedDataKeys: ['meds', 'newMed'],
+          verifier: verifierForPeer(),
+          revocations: revocationsSet,
+          receiptLog: receiptLog.clinic,
+          now,
+          requestText: question,
+        })
+        if (!gate.ok) {
+          sendJson(res, gate.status, { ok: false, error: gate.error, ...gate.extra })
+          return true
+        }
         const result = requestPrescriberCheck(body || {})
-        sendJson(res, 200, { ok: true, ...result })
+        sendJson(res, 200, { ok: true, ...result, receipt: gate.receipt })
+        return true
+      }
+      if (method === 'GET' && path === '/api/receipt-log') {
+        sendJson(res, 200, { ok: true, entries: receiptLog.clinic.entries.slice(-20) })
         return true
       }
       return false
@@ -349,7 +507,7 @@ export async function startRelayServers({
       return { key, site: key.split('/')[0], ok: false, expectedSha256: '', actualSha256: await hashJson(doc), reason: 'integrity_not_pinned' }
     }
     const v = await verifyHash(expectedSha256, doc)
-    return { key, site: key.split('/')[0], ...v }
+    return { key, site: key.split('/')[0], ...v, ...(v.ok ? {} : { reason: 'integrity_mismatch' }) }
   }
 
   async function assertArtifactIntegrity(key, doc) {
@@ -488,6 +646,21 @@ export async function startRelayServers({
         return true
       }
 
+      // v3: the guardian's public key + the revocation list (hashes only).
+      if (method === 'GET' && path === '/.well-known/consent-receipt-key.json') {
+        sendJson(res, 200, receiptKeys.publicDocument(origins.guardian))
+        return true
+      }
+      if (method === 'GET' && path === '/.well-known/consent-revocation.json') {
+        sendJson(res, 200, {
+          v: 1,
+          issuer: origins.guardian,
+          revoked: registry.listRevocations(now().getTime()),
+          generatedAt: now().toISOString(),
+        })
+        return true
+      }
+
       // Dynamic published files (origins are the live sites).
       if (method === 'GET' && path === '/agent-manifest.json') {
         sendJson(res, 200, guardianManifest())
@@ -605,6 +778,94 @@ export async function startRelayServers({
         return true
       }
 
+      // ---- v3: real on-disk drift → semantic diff → re-consent card ---------
+      if (method === 'POST' && path === '/api/integrity/drift') {
+        if (body?.confirmed !== true) {
+          sendJson(res, 409, { ok: false, error: 'confirmation_required' })
+          return true
+        }
+        const siteName = body?.site === 'clinic' ? 'clinic' : 'pharmacy'
+        const r = await applyDrift({ root: rootDir, dataDir, site: siteName, now })
+        if (!r.ok) {
+          sendJson(res, r.error === 'drift_already_pending' ? 409 : 400, r)
+          return true
+        }
+        const entry = store.appendAudit({
+          type: 'integrity',
+          sessionId: body?.sessionId || null,
+          origin: origins[siteName],
+          network: NETWORK_BY_SITE[siteName],
+          action: 'drift_detected',
+          decision: 'blocked',
+          outcome: 'blocked',
+          error: 'integrity_mismatch',
+          requestPreview: `real file change · ${r.artifact}`,
+          requestHash: sha256(String(r.afterSha || '')),
+        })
+        sendJson(res, 200, { ok: true, ...r, auditSeq: entry.seq })
+        return true
+      }
+
+      if (method === 'POST' && path === '/api/integrity/drift/approve') {
+        if (body?.confirmed !== true) {
+          sendJson(res, 409, { ok: false, error: 'confirmation_required' })
+          return true
+        }
+        const r = await approveDrift({ root: rootDir, dataDir, integrityPath, now })
+        if (!r.ok) {
+          sendJson(res, r.error === 'no_drift_pending' ? 409 : 400, r)
+          return true
+        }
+        // Re-read the pins on disk so GET /api/integrity sees the new version.
+        try {
+          integrityRecord = JSON.parse(readFileSync(integrityPath, 'utf8'))
+        } catch {
+          integrityRecord = null
+        }
+        const siteName = String(r.artifact || '').split('/')[0] === 'clinic' ? 'clinic' : 'pharmacy'
+        const entry = store.appendAudit({
+          type: 'integrity',
+          sessionId: body?.sessionId || null,
+          origin: origins[siteName],
+          network: NETWORK_BY_SITE[siteName],
+          action: 'reconsent_approved',
+          decision: 'confirmed',
+          outcome: 'ok',
+          requestPreview: `re-pinned new version · ${r.artifact}`,
+          requestHash: sha256(String(r.afterSha || '')),
+        })
+        sendJson(res, 200, { ...r, auditSeq: entry.seq })
+        return true
+      }
+
+      if (method === 'POST' && path === '/api/integrity/drift/restore') {
+        const r = restoreDrift({ root: rootDir, dataDir })
+        if (!r.ok) {
+          sendJson(res, r.error === 'no_drift_pending' ? 409 : 400, r)
+          return true
+        }
+        const siteName = String(r.artifact || '').split('/')[0] === 'clinic' ? 'clinic' : 'pharmacy'
+        const entry = store.appendAudit({
+          type: 'integrity',
+          sessionId: body?.sessionId || null,
+          origin: origins[siteName],
+          network: NETWORK_BY_SITE[siteName],
+          action: 'reconsent_kept_blocking',
+          decision: 'blocked',
+          outcome: 'blocked',
+          error: 'integrity_mismatch',
+          requestPreview: `kept blocking · restored ${r.artifact}`,
+          requestHash: sha256(String(r.artifact || '')),
+        })
+        sendJson(res, 200, { ...r, auditSeq: entry.seq })
+        return true
+      }
+
+      if (method === 'GET' && path === '/api/integrity/drift') {
+        sendJson(res, 200, { ok: true, pending: readDriftState(dataDir) })
+        return true
+      }
+
       // ---- prompt injection / sly_data exfiltration simulator -------------
       if (method === 'POST' && path === '/api/injection/simulate') {
         const lang = body?.lang === 'en' ? 'en' : 'ko'
@@ -676,6 +937,13 @@ export async function startRelayServers({
 
       // ---- consent decision (the card in the browser posts here) ----------
       if (method === 'POST' && path === '/api/consent/decide') {
+        // Same-origin (or no Origin header = CLI/test) only: another website
+        // cannot mint a consent decision for this guardian.
+        const reqOrigin = normalizeOrigin(req.headers.origin || '')
+        if (reqOrigin && reqOrigin !== origins.guardian) {
+          sendJson(res, 403, { ok: false, error: 'cross_origin_write_forbidden' })
+          return true
+        }
         const {
           sessionId,
           origin,
@@ -691,6 +959,22 @@ export async function startRelayServers({
           sendJson(res, 400, { ok: false, error: check.error })
           return true
         }
+        // v3: optional Consent Card JSON (14 required fields). Its hash becomes
+        // the receipt's `ch` claim, tying the card the person saw to the receipt.
+        let cardHash = ''
+        if (body?.card && typeof body.card === 'object') {
+          const checkCard = validateCardJson(body.card)
+          if (!checkCard.ok) {
+            sendJson(res, 400, { ok: false, error: 'invalid_card_json', errors: checkCard.errors })
+            return true
+          }
+          const computed = await cardHashOf(body.card)
+          if (body.card.hash && body.card.hash !== computed) {
+            sendJson(res, 400, { ok: false, error: 'card_hash_mismatch', expected: computed })
+            return true
+          }
+          cardHash = computed
+        }
         const result = registry.decide({
           sessionId,
           origin,
@@ -701,6 +985,7 @@ export async function startRelayServers({
           fields,
           reason,
           parentGrantId,
+          cardHash,
         })
         if (!result.ok) {
           const status = result.error === 'peer_not_allowed' ? 403 : 400
@@ -719,14 +1004,20 @@ export async function startRelayServers({
           parentGrantId: result.parentGrantId || undefined,
           requestPreview: check.text.slice(0, 140),
           requestHash: sha256(check.text),
+          ...(cardHash ? { cardHash } : {}),
         })
-        sendJson(res, 200, { ...result, auditSeq: entry.seq })
+        sendJson(res, 200, { ...result, cardHash, auditSeq: entry.seq })
         return true
       }
 
-      // ---- consent authorize (used by the browser runtime before a hop) ---
+      // ---- consent authorize (the ONE place a receipt is minted) ---------
       if (method === 'POST' && path === '/api/consent/authorize') {
-        const { sessionId, origin, grantId = null, purpose = '', fields = null } = body || {}
+        const reqOrigin = normalizeOrigin(req.headers.origin || '')
+        if (reqOrigin && reqOrigin !== origins.guardian) {
+          sendJson(res, 403, { ok: false, error: 'cross_origin_write_forbidden' })
+          return true
+        }
+        const { sessionId, origin, grantId = null, purpose = '', fields = null, request = '' } = body || {}
         const auth = registry.authorize({
           sessionId,
           origin,
@@ -739,7 +1030,43 @@ export async function startRelayServers({
           sendJson(res, 403, { ok: false, error: auth.reason, ...auth })
           return true
         }
-        sendJson(res, 200, { ok: true, ...auth })
+        // Backward compatibility for callers that do not send the request
+        // sentence: no receipt, flagged so nobody mistakes it for a peer call.
+        if (String(request || '') === '') {
+          sendJson(res, 200, { ok: true, ...auth, receipt_required_for_peer: true })
+          return true
+        }
+        const check = sanitizeRequestText(request)
+        if (!check.ok) {
+          sendJson(res, 400, { ok: false, error: check.error })
+          return true
+        }
+        const { receipt, claims } = mintReceipt({
+          sessionId,
+          auth,
+          requestText: check.text,
+          purpose,
+        })
+        const entry = store.appendAudit({
+          type: 'consent',
+          sessionId,
+          origin: auth.origin,
+          purpose: auth.purpose || purpose,
+          decision: 'authorize',
+          outcome: 'allowed',
+          fields: Array.isArray(auth.fields) ? auth.fields : undefined,
+          requestPreview: check.text.slice(0, 140),
+          requestHash: sha256(check.text),
+          parentGrantId: auth.parentGrantId || undefined,
+          ...(claims.ch ? { cardHash: claims.ch } : {}),
+        })
+        sendJson(res, 200, {
+          ok: true,
+          ...auth,
+          receipt,
+          receiptMeta: { jti: claims.jti, fld: claims.fld, sc: claims.sc, ch: claims.ch, exp: claims.exp },
+          auditSeq: entry.seq,
+        })
         return true
       }
 
@@ -881,6 +1208,15 @@ export async function startRelayServers({
           return true
         }
 
+        // v3: the server-side hop also mints and attaches a receipt — the peer
+        // refuses any action call without one.
+        const { receipt: hopReceipt, claims: hopClaims } = mintReceipt({
+          sessionId,
+          auth,
+          requestText: check.text,
+          purpose,
+        })
+
         try {
           const { network } = await loadPeerNetwork(policy.origin, policy.networkName)
           const callAction = async (action, args) => {
@@ -890,14 +1226,27 @@ export async function startRelayServers({
             try {
               r = await fetchImpl(`${policy.origin}${endpoint}`, {
                 method: 'POST',
-                headers: { 'content-type': 'application/json' },
+                headers: { 'content-type': 'application/json', [RECEIPT_HEADER]: hopReceipt },
                 body: JSON.stringify(args || {}),
                 signal: AbortSignal.timeout(timeoutMs),
               })
             } catch {
               throw new RelayError('peer_unavailable', 502)
             }
-            if (!r.ok) throw new RelayError('peer_action_failed', 502)
+            if (!r.ok) {
+              let peerError = ''
+              let peerBody = null
+              try {
+                peerBody = await r.json()
+                peerError = peerBody?.error || ''
+              } catch {
+                peerError = ''
+              }
+              if (r.status === 401 || r.status === 403 || r.status === 409) {
+                throw new RelayError(peerError || 'peer_action_failed', r.status, { status: r.status })
+              }
+              throw new RelayError('peer_action_failed', 502)
+            }
             try {
               return await r.json()
             } catch {
@@ -940,6 +1289,14 @@ export async function startRelayServers({
             fields: sly.fields,
             consentScope: auth.scope,
             parentGrantId: auth.parentGrantId || null,
+            receipt: {
+              jti: hopClaims.jti,
+              fld: hopClaims.fld,
+              pur: hopClaims.pur,
+              sc: hopClaims.sc,
+              ch: hopClaims.ch,
+              verified: true,
+            },
             auditSeq: entry.seq,
           })
         } catch (err) {
@@ -1076,6 +1433,12 @@ export async function startRelayServers({
     guardianLinks,
     allowedOrigins,
     verifyIntegrity: verifyAllIntegrity,
+    rootDir,
+    dataDir,
+    receiptKeys,
+    receiptLog,
+    receipts,
+    receiptVerifier: verifierForPeer,
     close: async () => {
       await Promise.all(
         Object.values(sites).map(

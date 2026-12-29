@@ -22,8 +22,14 @@
  *       lang="ko"
  *   ></care-consent-card>
  *
+ * Consent Card JSON (v3)
+ *   Set the `card` property (or a JSON `card` attribute) to the minimal Consent
+ *   Card JSON from shared/card-json.mjs. When present it wins over the loose
+ *   attributes, and the decision event carries `cardId` and `hash` — the same
+ *   hash that travels in the signed receipt's `ch` claim.
+ *
  * Events
- *   care-consent-decision  → detail: { decision: 'allow-once' | 'allow-session' | 'deny', origin, label }
+ *   care-consent-decision  → detail: { decision: 'allow-once' | 'allow-session' | 'deny', origin, label, cardId, hash, card }
  *
  * Reads attribute JSON failures safely (falls back to empty arrays).
  * No dependencies, no build step. Works from file:// as well as HTTPS.
@@ -191,7 +197,7 @@ template.innerHTML = `<style>${STYLE}</style>
    element registers itself. */
 class CareConsentCard extends HTMLElement {
   static get observedAttributes() {
-    return ['origin', 'label', 'purpose', 'request', 'reads', 'private-fields', 'lang', 'diff', 'delegation', 'last-rule', 'field-count']
+    return ['origin', 'label', 'purpose', 'request', 'reads', 'private-fields', 'lang', 'diff', 'delegation', 'last-rule', 'field-count', 'card']
   }
 
   constructor() {
@@ -199,7 +205,46 @@ class CareConsentCard extends HTMLElement {
     this.attachShadow({ mode: 'open' })
     this.shadowRoot.appendChild(template.content.cloneNode(true))
     this._expanded = false
+    this._card = null
     this.shadowRoot.addEventListener('click', (e) => this._onClick(e))
+  }
+
+  /** Consent Card JSON object (shared/card-json.mjs). Null when not set. */
+  get card() {
+    if (this._card) return this._card
+    const raw = this.getAttribute('card')
+    if (!raw) return null
+    try {
+      return JSON.parse(raw)
+    } catch {
+      return null
+    }
+  }
+
+  set card(obj) {
+    this._card = obj && typeof obj === 'object' ? obj : null
+    if (this._card) {
+      try {
+        this.setAttribute('card', JSON.stringify(this._card))
+      } catch {
+        /* ignore */
+      }
+    } else {
+      this.removeAttribute('card')
+    }
+    if (this.isConnected) this._render()
+  }
+
+  _cardFromAttr() {
+    if (this._card) return this._card
+    const raw = this.getAttribute('card')
+    if (!raw) return null
+    try {
+      const parsed = JSON.parse(raw)
+      return parsed && typeof parsed === 'object' ? parsed : null
+    } catch {
+      return null
+    }
   }
 
   connectedCallback() {
@@ -231,12 +276,24 @@ class CareConsentCard extends HTMLElement {
     const root = this.shadowRoot
     const q = (sel) => root.querySelector(sel)
 
-    const origin = this.getAttribute('origin') || 'peer.example'
-    const label = this.getAttribute('label') || origin
-    const purpose = this.getAttribute('purpose') || ''
-    const request = this.getAttribute('request') || ''
-    const reads = this._jsonAttr('reads', [])
-    const priv = this._jsonAttr('private-fields', this._t('privateDefault'))
+    // v3 · the minimal Consent Card JSON wins when present.
+    const card = this._cardFromAttr()
+    const origin = (card && card.destination && (card.destination.origin || card.destination.host)) || this.getAttribute('origin') || 'peer.example'
+    const label = this.getAttribute('label') || (card && card.destination && card.destination.host) || origin
+    const purpose = (card && card.purpose) || this.getAttribute('purpose') || ''
+    const request = (card && card.request && card.request.text) || this.getAttribute('request') || ''
+    let reads = this._jsonAttr('reads', [])
+    if (Array.isArray(reads) && reads.length && card && Array.isArray(card.fields) && card.fields.length) {
+      const keys = new Set(card.fields.map((f) => f.key))
+      reads = reads.filter((r) => !r.key || keys.has(r.key))
+    }
+    if ((!reads || reads.length === 0) && card && Array.isArray(card.fields) && card.fields.length) {
+      reads = card.fields.map((f) => ({ label: f.label || f.key, value: f.key }))
+    }
+    const priv =
+      card && Array.isArray(card.never_shared) && card.never_shared.length
+        ? card.never_shared
+        : this._jsonAttr('private-fields', this._t('privateDefault'))
 
     q('.kicker-text').textContent = this._t('kicker')
     q('.title').textContent = this._t('titleLabel', label)
@@ -280,11 +337,14 @@ class CareConsentCard extends HTMLElement {
     }
 
     // F3 · a remembered rejection reason changes this card
-    const lastRule = this.getAttribute('last-rule')
+    const lastRule = this.getAttribute('last-rule') || (card && card.last_rule && card.last_rule.reason) || ''
     const ruleEl = q('.rule-note')
     if (lastRule === 'too_much_info') {
       ruleEl.hidden = false
-      ruleEl.textContent = this._t('lastRuleTooMuch', this.getAttribute('field-count') || reads.length)
+      ruleEl.textContent = this._t(
+        'lastRuleTooMuch',
+        this.getAttribute('field-count') || (card && card.fields && card.fields.length) || reads.length,
+      )
     } else {
       ruleEl.hidden = true
     }
@@ -357,10 +417,18 @@ class CareConsentCard extends HTMLElement {
       return
     }
     const decision = act === 'allow-once' || act === 'allow-session' ? act : 'deny'
+    const card = this._cardFromAttr()
     this.hidden = true
     this.dispatchEvent(
       new CustomEvent('care-consent-decision', {
-        detail: { decision, origin: this.getAttribute('origin'), label: this.getAttribute('label') },
+        detail: {
+          decision,
+          origin: this.getAttribute('origin'),
+          label: this.getAttribute('label'),
+          cardId: card ? card.id : null,
+          hash: card ? card.hash : null,
+          card: card || null,
+        },
         bubbles: true,
         composed: true,
       }),

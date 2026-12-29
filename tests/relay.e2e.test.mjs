@@ -97,19 +97,25 @@ test('three sites publish manifest / network / links with CORS; guardian manifes
     const cState = await getJson(`${clinic}/api/clinic-state`)
     assert.equal(cState.json.state.name, '푸른동네의원')
 
+    // v3: the peers check a consent receipt at their own door. A direct call
+    // with no x-care-consent header is refused with 403 consent_receipt_required
+    // (receipt-bearing calls are covered in tests/receipt.test.mjs, T7).
     const check = await postJson(`${pharmacy}/api/check-interactions`, {
       meds: [{ name: '암로디핀' }, { name: '이부프로펜', newlyPrescribed: true }],
       newMed: { name: '이부프로펜' },
     })
-    assert.equal(check.json.findings.length, 1)
+    assert.equal(check.status, 403)
+    assert.equal(check.json.error, 'consent_receipt_required')
     const slots = await postJson(`${pharmacy}/api/list-pickup-slots`, {})
-    assert.equal(slots.json.nextRefillDate, '2027-01-22')
+    assert.equal(slots.status, 403)
+    assert.equal(slots.json.error, 'consent_receipt_required')
     const clinicCheck = await postJson(`${clinic}/api/request-prescriber-check`, {
       meds: [{ name: '이부프로펜', dose: '200mg', newlyPrescribed: true }],
       newMed: { name: '이부프로펜', dose: '200mg' },
       question: '괜찮을까요?',
     })
-    assert.match(clinicCheck.json.reply, /합성 데모 응답/)
+    assert.equal(clinicCheck.status, 403)
+    assert.equal(clinicCheck.json.error, 'consent_receipt_required')
   })
 })
 

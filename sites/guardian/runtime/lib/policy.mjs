@@ -278,7 +278,32 @@ export function applyRejectionRule({ reason = '', suggestedFields = [] } = {}) {
 // ---------------------------------------------------------------------------
 export function createConsentRegistry({ ttlMs = 30 * 60 * 1000, now = () => Date.now() } = {}) {
   const sessions = new Map()
+  // sidHash (sha256('care-relay-session:' + sessionId)) -> until (ms). Only the
+  // hash is kept: the raw session id never appears in the revocation list.
+  const revocations = new Map()
   let grantSeq = 1
+
+  function sessionSidHash(sessionId) {
+    return sha256('care-relay-session:' + String(sessionId || ''))
+  }
+
+  /** Revoke every session receipt minted for this session (until = now + ttl). */
+  function revokeSession(sessionId, { untilMs = null } = {}) {
+    if (!sessionId) return null
+    const sidHash = sessionSidHash(sessionId)
+    const until = untilMs ?? now() + ttlMs
+    revocations.set(sidHash, until)
+    return { sidHash, until: new Date(until).toISOString() }
+  }
+
+  /** Active revocations, hashes only. */
+  function listRevocations(at = now()) {
+    const out = []
+    for (const [sidHash, until] of revocations.entries()) {
+      if (until > at) out.push({ sidHash, until: new Date(until).toISOString() })
+    }
+    return out
+  }
 
   function getOrCreate(sessionId) {
     if (!sessions.has(sessionId)) {
@@ -334,6 +359,7 @@ export function createConsentRegistry({ ttlMs = 30 * 60 * 1000, now = () => Date
     fields = null,
     reason = '',
     parentGrantId = null,
+    cardHash = '',
   }) {
     if (!sessionId) return { ok: false, error: 'missing_session' }
     const normOrigin = normalizeOrigin(origin)
@@ -350,8 +376,20 @@ export function createConsentRegistry({ ttlMs = 30 * 60 * 1000, now = () => Date
       if (why === 'too_much_info' || why === 'dont_send_to_site') {
         s.rules.set(normOrigin, { reason: why, at: now() })
       }
+      // "Don't send to this site" also revokes every session receipt already
+      // minted for this session, so the peer refuses them with receipt_revoked.
+      let revoked = null
+      if (why === 'dont_send_to_site') revoked = revokeSession(sessionId)
       const rule = s.rules.get(normOrigin) || null
-      return { ok: true, allowed: false, decision: 'deny', origin: normOrigin, reason: why || null, rule: rule ? { ...rule } : null }
+      return {
+        ok: true,
+        allowed: false,
+        decision: 'deny',
+        origin: normOrigin,
+        reason: why || null,
+        rule: rule ? { ...rule } : null,
+        ...(revoked ? { revokedSession: revoked.sidHash } : {}),
+      }
     }
 
     const bound = normalizeFields(fields)
@@ -368,6 +406,7 @@ export function createConsentRegistry({ ttlMs = 30 * 60 * 1000, now = () => Date
         fields: bound,
         label,
         parentGrantId: parentGrantId || null,
+        cardHash: String(cardHash || ''),
         createdAt: now(),
         expiresAt: now() + ttlMs,
       }
@@ -381,6 +420,7 @@ export function createConsentRegistry({ ttlMs = 30 * 60 * 1000, now = () => Date
         origin: normOrigin,
         purpose,
         fields: bound,
+        cardHash: grant.cardHash,
         expiresAt: grant.expiresAt,
       }
     }
@@ -393,6 +433,7 @@ export function createConsentRegistry({ ttlMs = 30 * 60 * 1000, now = () => Date
         fields: bound,
         label,
         parentGrantId: parentGrantId || null,
+        cardHash: String(cardHash || ''),
         decidedAt: now(),
         expiresAt: now() + ttlMs,
       }
@@ -409,6 +450,7 @@ export function createConsentRegistry({ ttlMs = 30 * 60 * 1000, now = () => Date
         origin: normOrigin,
         purpose,
         fields: bound,
+        cardHash: row.cardHash,
         expiresAt: row.expiresAt,
       }
     }
@@ -443,6 +485,7 @@ export function createConsentRegistry({ ttlMs = 30 * 60 * 1000, now = () => Date
         label,
         parentGrantId: parent.id,
         delegated: true,
+        cardHash: String(cardHash || ''),
         createdAt: now(),
         expiresAt: now() + ttlMs,
       }
@@ -457,6 +500,7 @@ export function createConsentRegistry({ ttlMs = 30 * 60 * 1000, now = () => Date
         purpose: grant.purpose,
         fields: bound,
         parentGrantId: parent.id,
+        cardHash: grant.cardHash,
         expiresAt: grant.expiresAt,
       }
     }
@@ -506,6 +550,10 @@ export function createConsentRegistry({ ttlMs = 30 * 60 * 1000, now = () => Date
           purpose: row.purpose || purpose || '',
           fields: row.fields || requested || null,
           parentGrantId: row.parentGrantId || null,
+          cardHash: row.cardHash || '',
+          expiresAt: row.expiresAt,
+          grantId: null,
+          sessionId,
         }
       }
       // The site was allowed for a different purpose only.
@@ -531,6 +579,9 @@ export function createConsentRegistry({ ttlMs = 30 * 60 * 1000, now = () => Date
         purpose: g.purpose || purpose || '',
         fields: g.fields || requested || null,
         parentGrantId: g.parentGrantId || null,
+        cardHash: g.cardHash || '',
+        expiresAt: g.expiresAt,
+        sessionId,
       }
     }
     return { allowed: false, reason: 'consent_required', origin: normOrigin }
@@ -570,7 +621,7 @@ export function createConsentRegistry({ ttlMs = 30 * 60 * 1000, now = () => Date
     return { ok: true }
   }
 
-  return { decide, authorize, getSession, resetSession }
+  return { decide, authorize, getSession, resetSession, revokeSession, listRevocations }
 }
 
 // ---------------------------------------------------------------------------

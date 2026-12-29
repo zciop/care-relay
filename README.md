@@ -12,7 +12,8 @@
 
 | Item | Status |
 |---|---|
-| Automated tests | ✅ **61/61** `node --test tests/*.test.mjs` (42 previous + 19 new: browser runtime, Delegation Firewall, Consent Diff, rejection rules, prod env) |
+| Automated tests | ✅ **79/79** `node --test tests/*.test.mjs` (61 v2 + 18 new v3 receipt / drift / card-JSON tests in `tests/receipt.test.mjs`) |
+| v3 · Peer-Enforced Consent Receipt | ✅ implemented + tested — guardian mints an Ed25519-signed receipt at `/api/consent/authorize`; the pharmacy and clinic **verify it at their own door** (`server/receipt-verify.mjs`) and refuse with 403/409 otherwise |
 | Browser runtime `sites/guardian/runtime/care-runtime.js` | ✅ added; the dashboard imports it and **hops run in the browser** (also exercised end-to-end in headless Chromium) |
 | Flow: Delegation Firewall · Consent Diff · rejection reason chips | ✅ implemented (F1/F2/F3 below) + tested |
 | Production origin config (`SITE_ROLE` · `PORT` · `PUBLIC_*_ORIGIN` · `PEER_TIMEOUT_MS`) | ✅ implemented + tested; **local `http://127.0.0.1` default preserved** |
@@ -30,6 +31,69 @@ npm test                 # 61 tests: policy, consent, sly_data, audit chain, int
 ```
 
 No dependencies, no API key needed: `npm install` is not even required (Node 22+ only, tested on Node 24).
+
+---
+
+## v3 — The receipt the other site checks
+
+> **Try it (10 seconds):** with `npm start` running, call the pharmacy **without** a receipt:
+>
+> ```bash
+> curl -i -X POST http://127.0.0.1:8084/api/check-interactions \
+>   -H 'content-type: application/json' -d '{"meds":[]}'
+> # → HTTP/1.1 403 ... {"ok":false,"error":"consent_receipt_required"}
+> ```
+>
+> The same button on the pharmacy page ("영수증 없이 직접 호출해 보기 (문 앞 확인)" / "Call directly without a receipt") shows the 403 in the page. After a normal approval in the guardian dashboard, `GET http://127.0.0.1:8084/api/receipt-log` shows the accepted line with `fields ["meds"]`.
+
+What v3 adds (all in this repo, zero new dependencies):
+
+1. **Signed, single-use, field-bound consent receipts.**
+   When the browser runtime calls `POST /api/consent/authorize` with the request sentence, the guardian mints **one** receipt — `x-care-consent: ccr1.<claims>.<signature>` — signed with **Ed25519** (`server/receipt-keys.mjs`). Claims: `iss`, `aud` (destination origin), `net` (peer network), `pur` (purpose), `req` (SHA-256 of the request sentence shown on the card), `fld` (approved fields, sorted), `sc` (`once` | `session`), `ch` (hash of the Consent Card JSON), `sid` (SHA-256 of the session id — the raw session never leaves), `iat`, `exp`.
+   The public key is published at `GET /.well-known/consent-receipt-key.json`; the revocation list (hashes only) at `GET /.well-known/consent-revocation.json`.
+2. **The peer verifies at its own door** (`server/receipt-verify.mjs`):
+
+   | Condition | Response |
+   |---|---|
+   | no `x-care-consent` header | `403 consent_receipt_required` |
+   | malformed / unknown key / bad signature | `401 invalid_consent_receipt` |
+   | `exp` passed | `403 receipt_expired` |
+   | `aud` ≠ this peer | `403 receipt_audience_mismatch` |
+   | `net` / `pur` mismatch | `403 receipt_purpose_mismatch` |
+   | `req` ≠ SHA-256 of the request/question | `403 receipt_claim_mismatch` |
+   | revoked session ("Don't send to this site") | `403 receipt_revoked` |
+   | `once` receipt reused (`jti`) | `409 receipt_replayed` |
+   | body data key outside `fld` (e.g. `newMed` when the card had only `meds`) | `403 receipt_field_violation` |
+
+   Every decision lands in the peer's receipt log (`GET /api/receipt-log`, last 20).
+3. **Your "no" becomes a rule the peer enforces.** "Too much information" narrows the next card (2 → 1 field); the narrowed list is all the receipt carries, so the peer refuses a body with `newMed` (`receipt_field_violation`). "Don't send to this site" revokes the session's receipts.
+4. **Consent Card minimal JSON (14 required fields)** — `shared/card-json.mjs` builds `{ v, id, session, created_at, destination, purpose, request, fields, never_shared, diff, scope, revoked, hash, audit_chain, … }`; `hash = sha256:` + `sorted-keys-json-v1` of the card (not full RFC 8785 JCS — keys are sorted, numbers/unicode are not normalised). The receipt's `ch` claim equals the card's `hash`. `<care-consent-card>` accepts the card object (`card` property / attribute) and emits `cardId` + `hash` in `care-consent-decision`.
+5. **Real on-disk drift → semantic diff → re-consent card.** `POST /api/integrity/drift {confirmed:true}` backs up and really rewrites one field of `sites/pharmacy/agent-manifest.json` on disk (`networks[0].description` + append) and leaves the pin stale → every verifier blocks with `integrity_mismatch`. The dashboard shows what changed (`before → after`) and asks again: **Approve new version** (`POST /api/integrity/drift/approve`, re-pins only that file, audit `reconsent_approved`) or **Keep blocking** (`POST /api/integrity/drift/restore`, restores the backup, audit `reconsent_kept_blocking`). `GET /api/integrity/drift` shows a pending drift; a second drift while one is pending returns `409 drift_already_pending`. Recovery without the UI: `curl -X POST http://127.0.0.1:8083/api/integrity/drift/restore`.
+6. **Reusable, MIT:** `server/receipt-verify.mjs` (peer middleware) + `shared/receipt.mjs` + `scripts/consent-probe.mjs`:
+
+   ```bash
+   # expect 403 consent_receipt_required
+   node scripts/consent-probe.mjs http://127.0.0.1:8084
+   # with a receipt from POST /api/consent/authorize → expect 200
+   node scripts/consent-probe.mjs http://127.0.0.1:8084 /api/check-interactions --receipt ccr1.…
+   ```
+
+   Wiring in a peer (about 10 lines):
+
+   ```js
+   import { verifyPeerReceipt, createReceiptVerifier, createReceiptLog } from './server/receipt-verify.mjs'
+   const log = createReceiptLog()
+   const gate = await verifyPeerReceipt({ req, endpoint: 'check-interactions', body,
+     expectedOrigin: MY_ORIGIN, network: 'care_pharmacy', allowedDataKeys: ['meds', 'newMed'],
+     verifier: createReceiptVerifier({ guardianOrigin: GUARDIAN_ORIGIN }),
+     revocations: async () => new Set(), receiptLog: log, now: () => new Date() })
+   if (!gate.ok) return sendJson(res, gate.status, { ok: false, error: gate.error })
+   ```
+
+**Honest limits (v3)**
+- The signature proves the **consent site** approved this hop; it is not "cryptographic proof that a person clicked". The click is enforced in the page with a same-origin check on `/api/consent/decide` and `/api/consent/authorize` (requests with a foreign `Origin` get `403 cross_origin_write_forbidden`; no Origin header = CLI/test is allowed).
+- This is **not a replacement for OAuth** — it is the per-hop consent layer on top. Session receipts (`sc: "session"`) are reusable until `exp` (30 min) unless revoked; single-use applies to `once` receipts.
+- Integrity pins are trust-on-first-use (a pin file, not PKI). A separately deployed peer fetches the guardian's key/revocation list by `iss` only if the issuer is in `ALLOWED_RECEIPT_ISSUERS` (default: `PUBLIC_GUARDIAN_ORIGIN`); if the key cannot be fetched it fails closed (`401`), and if the revocation list cannot be fetched an empty set is used (receipts are short-lived).
 
 ---
 

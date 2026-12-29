@@ -81,9 +81,19 @@
         <div class="security-actions">
           <button class="ghost" id="btnVerifyIntegrity" type="button" data-i18n="security.verify">무결성 다시 검증</button>
           <button class="warn" id="btnTamper" type="button" data-i18n="security.tamper">변조 시뮬레이션 (fail-closed 차단)</button>
+          <button class="warn" id="btnDrift" type="button" data-i18n="security.drift">약국 공개 파일을 실제로 바꿔 보기 (드리프트)</button>
           <button class="warn" id="btnInjection" type="button" data-i18n="security.injection">프롬프트 인젝션 · sly_data 유출 차단 시연</button>
         </div>
         <div class="integrity-note" id="integrityNote" hidden></div>
+        <div class="reconsent-card" id="reconsentCard" hidden>
+          <div class="reconsent-title" data-i18n="drift.cardTitle">햇살약국의 공개 파일이 바뀌었어요</div>
+          <div class="reconsent-label" data-i18n="drift.changed">바뀐 내용</div>
+          <ul class="reconsent-diff" id="reconsentDiff"></ul>
+          <div class="reconsent-actions">
+            <button class="warn" id="driftApprove" type="button" data-i18n="drift.approve">새 버전 승인</button>
+            <button class="ghost" id="driftKeep" type="button" data-i18n="drift.keepBlocking">계속 차단</button>
+          </div>
+        </div>
       </div>
 
       <div class="section-title" data-i18n="section.byok">BYOK · 내 LLM 설정 (선택)</div>
